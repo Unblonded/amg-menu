@@ -227,7 +227,8 @@ Run it after any change to `src/transport`, `src/uds` or `src/flow`.
 
 Pushing a `v*` tag builds the app for macOS (Apple Silicon and Intel) and Linux
 (x86-64), runs `safety-tests` on each, and publishes a GitHub release with the
-archives and their SHA-256 checksums. If any test fails, nothing is published.
+programs as plain files, plus their SHA-256 checksums. If any test fails, nothing
+is published.
 
 ```sh
 git tag v0.1.0
@@ -238,8 +239,20 @@ git push origin v0.1.0
 ```
 
 Running the **Release** workflow by hand from the Actions tab does the build and
-tests only, and publishes nothing. The macOS app isn't signed, so macOS will
-block it the first time: right-click it and choose Open.
+tests only, and publishes nothing.
+
+A downloaded program isn't marked as runnable, so do that first. The macOS build
+isn't signed either, so macOS blocks it until you clear the download flag:
+
+```sh
+chmod +x amg-menu-v0.1.2-macos-universal
+```
+
+```sh
+xattr -d com.apple.quarantine amg-menu-v0.1.2-macos-universal
+```
+
+Linux only needs the `chmod` step.
 
 ## Layout
 
