@@ -69,6 +69,7 @@ std::optional<double> Elm327::batteryVoltage() {
 
 bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
     std::lock_guard<std::recursive_mutex> lk(ioLock_);
+    writesEnabled_ = false;   // every connection starts read-only
     cfg_ = cfg;
     if (!port_.open(device, baud)) return false;
 
@@ -112,6 +113,7 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
 
 void Elm327::disconnect() {
     std::lock_guard<std::recursive_mutex> lk(ioLock_);
+    writesEnabled_ = false;
     if (port_.isOpen()) {
         at("ATPC", 500); // protocol close
         port_.close();
@@ -174,10 +176,11 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
     if (!port_.isOpen()) return {};
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
-    if (!isAllowedReadOnly(pdu)) {
-        char b[96];
+    if (!isAllowed(pdu, writesEnabled_)) {
+        char b[112];
         std::snprintf(b, sizeof(b),
-                      "ELM327 read-only: SID 0x%02X refused at transport (not sent).", pdu[0]);
+                      "ELM327: SID 0x%02X refused at transport (not an allowed %s).",
+                      pdu[0], writesEnabled_ ? "read or 0x1D0 coding write" : "read; writes are off");
         Log::instance().error(b);
         return {};
     }

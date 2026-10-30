@@ -64,6 +64,8 @@ add_executable(amg-menu
     src/cbf/CbfFile.cpp
     src/flow/Ic204Backup.cpp
     src/flow/CodingAnalyzer.cpp
+    src/uds/UnlockEcuProvider.cpp
+    src/flow/Ic204Coding.cpp
 )
 target_include_directories(amg-menu PRIVATE src)
 target_link_libraries(amg-menu PRIVATE imgui OpenGL::GL)

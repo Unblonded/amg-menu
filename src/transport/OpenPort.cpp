@@ -22,6 +22,7 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
     frameQ_.clear();
     filterId_.clear();
     channelOpen_ = false;
+    writesEnabled_ = false;   // every connection starts read-only
     if (!port_.open(device, 115200)) return false;
 
     Log::instance().info("OpenPort: bringing up link (read-only)...");
@@ -76,6 +77,7 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
 
 void OpenPort::disconnect() {
     std::lock_guard<std::mutex> lk(ioLock_);
+    writesEnabled_ = false;
     if (!port_.isOpen()) return;
     try {
         if (channelOpen_) {
@@ -305,10 +307,11 @@ std::vector<uint8_t> OpenPort::request(const std::string& hexPdu, int timeoutMs)
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
 
-    if (!isAllowedReadOnly(pdu)) {
-        char b[96];
+    if (!isAllowed(pdu, writesEnabled_)) {
+        char b[112];
         std::snprintf(b, sizeof(b),
-                      "OpenPort read-only: SID 0x%02X refused at transport (not sent).", pdu[0]);
+                      "OpenPort: SID 0x%02X refused at transport (not an allowed %s).",
+                      pdu[0], writesEnabled_ ? "read or 0x1D0 coding write" : "read; writes are off");
         Log::instance().error(b);
         return {};
     }

@@ -7,6 +7,7 @@
 #include "cbf/CbfFile.h"
 #include "flow/Ic204Backup.h"
 #include "flow/CodingAnalyzer.h"
+#include "flow/Ic204Coding.h"
 
 #include <string>
 #include <vector>
@@ -22,8 +23,10 @@
 // (only used if a cluster refuses reads without it) is marshalled back to the UI
 // thread through KeyExchange.
 //
-// Everything this app does on the vehicle is READ-ONLY: identify, read/back-up
-// EEPROM, and probe the coding window. No write service is wired.
+// The app is READ-ONLY by default: identify, read/back-up EEPROM, probe coding.
+// Writing the 9-byte AMG coding window at 0x1D0 is possible but off until the
+// operator explicitly enables it, and even then the transport refuses any write
+// that is not exactly that window.
 class App {
 public:
     App();
@@ -38,14 +41,17 @@ private:
     void drawCbfPanel();
     void drawActionsPanel();
     void drawCodingPanel();
+    void drawWritePanel();
     void drawLogPanel();
     void drawKeyModal();
+    void drawWriteConfirmModal();
 
     // ---- worker actions (run off-thread) ----
     void startConnect();
     void startIdentify();
     void startBackup();
     void startProbe();
+    void startWriteCoding();   // the only action that changes the cluster
     void startDisconnect();
     void startDetect();
     void applyDetect();   // UI thread: copy the worker's detection into the settings
@@ -100,6 +106,16 @@ private:
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
     char                           backupDir_[512];
+
+    // ---- write (AMG coding) ----
+    bool                           writeArmed_ = false;      // operator toggled writing on
+    char                           unlockExe_[512] = {0};    // path to consoleunlockecu
+    char                           unlockDb_[512]  = {0};    // path to UnlockECU db.json
+    bool                           useAutoKey_ = true;       // UnlockECU vs manual paste
+    char                           writeConfirm_[16] = {0};  // must type WRITE
+    Ic204Coding::Result            lastWrite_;
+    bool                           haveWriteResult_ = false;
+    std::unique_ptr<ISeedKeyProvider> unlockProvider_;       // built per write
 
     // ---- battery voltage (adapter-measured, OBD pin 16) ----
     void                           pollVoltage();      // runs on voltThread_

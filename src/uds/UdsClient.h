@@ -13,10 +13,11 @@
 //   0x23 ReadMemoryByAddress        (EEPROM backup + coding probe)
 //   0x27 SecurityAccess             (seed/key handshake — key via provider)
 //   0x3E TesterPresent              (keep-alive)
+//   0x3D WriteMemoryByAddress       (coding window only; off unless enabled)
 //   0x11 ECUReset                   (available but NOT called by any flow here)
 //
-// There is deliberately no WriteMemoryByAddress (0x3D) / WriteDataByIdentifier
-// here: this build probes and backs up only.
+// WriteMemoryByAddress is restricted to the 9-byte AMG coding window by the
+// transport wire gate; there is no WriteDataByIdentifier.
 class UdsClient {
 public:
     UdsClient() = default;
@@ -41,6 +42,10 @@ public:
     // ReadMemoryByAddress using ELM physical addressing: alfid high nibble =
     // addr length, low nibble = size length. Here 4-byte addr, 1-byte size.
     Response readMemoryByAddress(uint32_t address, uint8_t length);
+    // WriteMemoryByAddress (0x3D). Only ever used for the 9-byte coding window;
+    // the transport refuses any other address/length even with writes enabled.
+    // Expects positive response 0x7D.
+    Response writeMemoryByAddress(uint32_t address, const std::vector<uint8_t>& data);
     void     testerPresent();
 
     // Full SecurityAccess for one level pair (seedSub e.g. 0x09, keySub 0x0A).

@@ -69,6 +69,21 @@ UdsClient::Response UdsClient::readMemoryByAddress(uint32_t address, uint8_t len
     return r;
 }
 
+UdsClient::Response UdsClient::writeMemoryByAddress(uint32_t address,
+                                                    const std::vector<uint8_t>& data) {
+    // alfid 0x14 -> 4-byte address, 1-byte length: "3D14<addr><len><data>".
+    // The transport's wire gate independently refuses anything but the 9-byte
+    // coding window, so a wrong address here cannot reach the bus.
+    if (data.empty() || data.size() > 255) { Response r; r.note = "bad write length"; return r; }
+    char hdr[24];
+    std::snprintf(hdr, sizeof(hdr), "3D14%08X%02X", address, (unsigned)data.size());
+    std::string pdu = hdr;
+    pdu += hexu::toHex(data, false);
+    auto r = transact(pdu, 8000);                 // IC204 write wants a long timeout (7D)
+    if (r.ok && r.sid != 0x7D) { r.ok = false; r.note = "unexpected sid"; }
+    return r;
+}
+
 void UdsClient::testerPresent() {
     if (t_) t_->request("3E00", 600);
 }

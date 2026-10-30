@@ -2,11 +2,12 @@
 
 A small Dear ImGui desktop tool for the Mercedes **IC204** instrument cluster.
 
-**This build is read-only (probe + backup only).** It identifies the cluster,
-backs up the full 16 KB EEPROM, and reports which bytes at `0x1D0` would need to
-change for a given display preset. It does **not** write to the cluster — there
-is no `WriteMemoryByAddress`/`WriteDataByIdentifier` path in the code, and both
-transports (OpenPort and ELM327) additionally refuse any non-read service at the wire.
+**Read-only by default.** It identifies the cluster, backs up the full 16 KB
+EEPROM, and reports which bytes at `0x1D0` would need to change for a given
+display preset. Writing the **9-byte AMG coding window at `0x1D0`** is possible
+but **off until you turn it on**, and even then both transports refuse at the
+wire any write that is not exactly that window — no other address, length, or
+service can ever be written. See **Writing the AMG coding** below.
 
 ## What it does
 
@@ -34,9 +35,40 @@ transports (OpenPort and ELM327) additionally refuse any non-read service at the
 Memory reads need **no security unlock**: backup and probe read straight away,
 so no seed is requested and no key is ever sent. Only if a cluster refuses a
 read with `7F 23 33` (securityAccessDenied) does the app fall back to the
-`27 09` / `27 0D` unlock. The key is not computed by this app: the UI shows
-the seed and waits for you to paste the 8-byte key from your own licensed key
-tool. Implement `ISeedKeyProvider` if you want to automate that step.
+`27 09` / `27 0D` unlock.
+
+## Writing the AMG coding (optional, off by default)
+
+Writing changes the cluster. The app keeps the risk as small as it can:
+
+- **Only `0x1D0`, only 9 bytes.** The wire gate in both transports permits a
+  single write PDU — `3D 14 10 00 01 D0 09` + 9 bytes — and nothing else, and
+  only while writing is armed. A wrong address or length never reaches the bus.
+- **Preconditions.** Connected, vehicle checklist ticked, a full EEPROM backup
+  taken this session, `0x1D0` probed, and the current bytes recognized (cleared
+  `FF` or a known preset). Unrecognized bytes are never overwritten.
+- **Before/after.** The current 9 bytes are saved to
+  `ic204_0x1D0_before_*.bin` first; the new bytes are then written, read back,
+  and compared. If the read-back is wrong, the old bytes are written back and
+  re-verified.
+- **Arming.** You must tick *Arm writing* and type `WRITE` in the confirmation
+  dialog. Writing re-locks the cluster (default session) as soon as it finishes,
+  and every connect/disconnect starts with writing off again.
+
+### SecurityAccess key
+
+Writing needs the `27 09` / `27 0D` unlock. The key is **not** computed by this
+app. Two options:
+
+- **UnlockECU console** — point the app at a built
+  [`consoleunlockecu`](https://github.com/jglim/UnlockECU) and its `db.json`.
+  The app runs it as `consoleunlockecu -d db.json -n IC204_<sw> -l <level>
+  -s <seed>` (via `fork`/`exec`, no shell) and reads the key back. The algorithm
+  stays entirely inside UnlockECU.
+- **Manual paste** — the app shows the seed; you compute the key yourself and
+  paste it back.
+
+Implement `ISeedKeyProvider` if you want a different source.
 
 ## Build
 
@@ -58,9 +90,9 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
   The app won't touch the car until you tick the vehicle checklist (stationary,
   engine off, ignition on, charger connected). The header shows the live battery
   voltage, and the app warns before a backup or probe below 12.2 V.
-- Both transports always refuse every non-read service. There is no setting to
-  turn that off, and the raw ELM327 AT-command path is private to the adapter
-  setup code.
+- Both transports refuse every service except reads and — only while writing is
+  armed — the one 9-byte `0x1D0` coding write (see above). Nothing else can be
+  written, and the raw ELM327 AT-command path is private to the adapter setup code.
 - Pick the right adapter type. The OpenPort bring-up never sends a bare CR,
   which an ELM327 treats as "repeat last command" (possibly a write left by
   another app). The ELM327 path refuses any device that doesn't identify as one.
@@ -76,9 +108,11 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
 ## Layout
 
 ```
-src/transport/  SerialPort, Elm327, OpenPort (+parser), ITransport
-src/uds/        UdsClient (10/22/23/27/3E/11 reads), SeedKeyProvider
+src/transport/  SerialPort, Elm327, OpenPort (+parser), AdapterDetect, ITransport
+src/uds/        UdsClient (10/22/23/27/3E reads + scoped 3D write),
+                SeedKeyProvider, UnlockEcuProvider
 src/cbf/        CbfFile (read-only identifier extraction)
-src/flow/       Ic204Backup, CodingAnalyzer, ClusterVariants (reference table)
-src/app/ ui/    App panels + theme
+src/flow/       Ic204Backup, CodingAnalyzer, Ic204Coding (write), ClusterVariants
+src/util/       Hex, Log, ExePath
+src/app/ ui/    App panels + theme, FileDialog
 ```

@@ -2,6 +2,8 @@
 #include "ui/Theme.h"
 #include "ui/FileDialog.h"
 #include "flow/ClusterVariants.h"
+#include "flow/Ic204Coding.h"
+#include "uds/UnlockEcuProvider.h"
 #include "util/Log.h"
 #include "util/Hex.h"
 #include "util/ExePath.h"
@@ -32,7 +34,7 @@ App::App() {
     const auto& t = variants::table();
     for (size_t i = 0; i < t.size(); ++i)
         if (t[i].label == "COLOR_3POT_AIR") { targetIdx_ = static_cast<int>(i); break; }
-    Log::instance().info("amg-menu ready. READ-ONLY build: backup + probe only, no writes.");
+    Log::instance().info("amg-menu ready. Read-only by default; the 0x1D0 coding write is off until armed.");
     voltThread_ = std::thread([this] { pollVoltage(); });
     startDetect();
 }
@@ -276,6 +278,51 @@ void App::startProbe() {
     }, "Probe coding (0x1D0)");
 }
 
+void App::startWriteCoding() {
+    // Preconditions are also enforced in the UI; re-checked here so the worker
+    // never writes on a stale click.
+    if (!connected_.load())      { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist())     return;
+    if (!writeArmed_)            { Log::instance().error("Writing is not armed."); return; }
+    if (lastBackupPath_.empty()) { Log::instance().error("Take a full EEPROM backup before writing."); return; }
+    if (!coding_.read)           { Log::instance().error("Probe 0x1D0 before writing."); return; }
+
+    std::array<uint8_t, 9> target = variants::table()[targetIdx_].bytes;
+    std::string swTag = identifiedSw_;
+    std::string dir   = backupDir_;
+
+    // Pick the key source for this write.
+    bool autoKey = useAutoKey_;
+    std::string exe = unlockExe_, db = unlockDb_;
+    runOnWorker([this, target, swTag, dir, autoKey, exe, db]() {
+        if (autoKey) {
+            unlockProvider_ = std::make_unique<UnlockEcuProvider>(exe, db);
+            uds_.setSeedKeyProvider(unlockProvider_.get());
+        } else {
+            uds_.setSeedKeyProvider(provider_.get());   // manual paste
+        }
+        struct Restore { UdsClient& u; CallbackSeedKeyProvider* p; ~Restore(){ u.setSeedKeyProvider(p); } }
+            restore{uds_, provider_.get()};
+
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
+        if (!unlockBoth()) { Log::instance().error("Write aborted: cluster not unlocked."); return; }
+        t->setWritesEnabled(true);
+        struct Disarm { ITransport* t; ~Disarm(){ if (t) t->setWritesEnabled(false); } } disarm{t};
+
+        Ic204Backup io(uds_);
+        Ic204Coding coder(uds_, io);
+        try { fs::create_directories(dir); } catch (...) {}
+        lastWrite_ = coder.writeCoding(target, dir, swTag);
+        haveWriteResult_ = true;
+        uds_.enterDefaultSession();   // re-lock immediately after
+
+        // refresh the on-screen coding view
+        CodingAnalyzer an(io);
+        coding_ = an.probe(variants::table()[targetIdx_].label);
+    }, "Write AMG coding (0x1D0)");
+}
+
 // ---------------------------------------------------------------- UI
 
 static void sectionTitle(const char* s) {
@@ -316,8 +363,8 @@ void App::drawHeaderBar() {
     }
     ImGui::Dummy(ImVec2(0, 2));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
-    ImGui::TextWrapped("Read-only build: identifies, backs up the full 16 KB EEPROM "
-                       "and probes 0x1D0. It never writes to the cluster.");
+    ImGui::TextWrapped("Read-only by default: identify, back up the 16 KB EEPROM, probe 0x1D0. "
+                       "Writing the 9-byte 0x1D0 coding window is possible but off until armed.");
     ImGui::PopStyleColor();
     ImGui::Separator();
 }
@@ -529,6 +576,113 @@ void App::drawCodingPanel() {
     ImGui::Dummy(ImVec2(0, 6));
 }
 
+void App::drawWritePanel() {
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
+    ImGui::TextUnformatted("Write AMG coding  0x1D0   (DANGER)");
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 2));
+
+    ImGui::TextWrapped("Writing changes the cluster. Only the 9 bytes at 0x1D0 can ever be "
+                       "written; the old bytes are saved first and the result is read back "
+                       "and verified. Keep a charger on the battery.");
+
+    // Preconditions.
+    bool haveBackup = !lastBackupPath_.empty();
+    bool probed     = coding_.read;
+    bool recognized = probed && (coding_.stateLabel.rfind("UNRECOGNIZED", 0) != 0);
+    auto req = [](bool ok, const char* label) {
+        ImGui::TextColored(ok ? theme::kGood : theme::kWarn, ok ? "[x] %s" : "[ ] %s", label);
+    };
+    ImGui::Dummy(ImVec2(0, 2));
+    req(connected_.load(), "connected");
+    req(vehicleConfirmed_, "vehicle checklist ticked");
+    req(haveBackup, "full EEPROM backup taken this session");
+    req(probed, "0x1D0 probed");
+    if (probed) req(recognized, "current 0x1D0 is recognized (FF or a known preset)");
+
+    ImGui::Dummy(ImVec2(0, 4));
+    ImGui::Checkbox("Use UnlockECU console for the key", &useAutoKey_);
+    if (useAutoKey_) {
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputTextWithHint("##uexe", "path to consoleunlockecu", unlockExe_, sizeof(unlockExe_));
+        ImGui::SetNextItemWidth(320);
+        ImGui::InputTextWithHint("##udb", "path to UnlockECU db.json", unlockDb_, sizeof(unlockDb_));
+    } else {
+        ImGui::TextColored(theme::kMuted, "Manual: the seed will be shown; paste the key yourself.");
+    }
+
+    ImGui::Dummy(ImVec2(0, 4));
+    ImGui::Checkbox("Arm writing (10-char gate below)", &writeArmed_);
+
+    const auto& tgt = variants::table()[targetIdx_];
+    bool canWrite = !busy() && writeArmed_ && connected_.load() && vehicleConfirmed_ &&
+                    haveBackup && probed && recognized;
+    ImGui::BeginDisabled(!canWrite);
+    ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
+    if (ImGui::Button("Write 0x1D0...", ImVec2(180, 30))) {
+        writeConfirm_[0] = 0;
+        ImGui::OpenPopup("Confirm coding write");
+    }
+    ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextColored(theme::kMuted, "target: %s", tgt.label.c_str());
+
+    drawWriteConfirmModal();
+
+    if (haveWriteResult_ && !busy()) {
+        ImGui::Dummy(ImVec2(0, 4));
+        using S = Ic204Coding::Result::Status;
+        ImVec4 c = lastWrite_.ok() ? theme::kGood
+                 : (lastWrite_.status == S::VerifyFailedNotRestored ? theme::kError : theme::kWarn);
+        ImGui::PushStyleColor(ImGuiCol_Text, c);
+        ImGui::TextWrapped("%s", lastWrite_.message.c_str());
+        ImGui::PopStyleColor();
+        if (!lastWrite_.oldBytesPath.empty())
+            ImGui::TextColored(theme::kMuted, "old bytes: %s", lastWrite_.oldBytesPath.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, 6));
+}
+
+void App::drawWriteConfirmModal() {
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Confirm coding write", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+
+    const auto& tgt = variants::table()[targetIdx_];
+    std::string cur = hexu::toHex(std::vector<uint8_t>(coding_.current.begin(), coding_.current.end()));
+    std::string to  = hexu::toHex(std::vector<uint8_t>(tgt.bytes.begin(), tgt.bytes.end()));
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
+    ImGui::TextUnformatted("This writes to the instrument cluster.");
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0, 2));
+    ImGui::Text("0x1D0 now : %s", cur.c_str());
+    ImGui::Text("will write: %s  (%s)", to.c_str(), tgt.label.c_str());
+    float v = batteryV_.load();
+    if (v >= 0.0f && v < 12.2f)
+        ImGui::TextColored(theme::kWarn, "Battery %.2f V - a charger is strongly advised.", v);
+    ImGui::Dummy(ImVec2(0, 4));
+    ImGui::TextUnformatted("Type WRITE to confirm:");
+    ImGui::SetNextItemWidth(120);
+    ImGui::InputText("##wc", writeConfirm_, sizeof(writeConfirm_));
+
+    bool typed = std::string(writeConfirm_) == "WRITE";
+    ImGui::BeginDisabled(!typed);
+    ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
+    if (ImGui::Button("Write now", ImVec2(130, 0))) {
+        writeConfirm_[0] = 0;
+        ImGui::CloseCurrentPopup();
+        startWriteCoding();
+    }
+    ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0))) { writeConfirm_[0] = 0; ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
 void App::drawLogPanel() {
     sectionTitle("Log");
     if (ImGui::Button("Clear log")) Log::instance().clear();
@@ -643,6 +797,7 @@ void App::draw() {
     drawCbfPanel();
     drawActionsPanel();
     drawCodingPanel();
+    drawWritePanel();
     ImGui::EndChild();
 
     ImGui::SameLine();
