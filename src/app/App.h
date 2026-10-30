@@ -67,7 +67,7 @@ private:
     Elm327                         elm_;
     OpenPort                       op_;
     UdsClient                      uds_;
-    ITransport*                    active_ = nullptr;
+    std::atomic<ITransport*>       active_{nullptr};   // read by the voltage poller
     std::unique_ptr<CallbackSeedKeyProvider> provider_;
 
     // ---- adapter auto-detect (worker fills pendingDetect_, UI applies it) ----
@@ -100,6 +100,12 @@ private:
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
     char                           backupDir_[512];
+
+    // ---- battery voltage (adapter-measured, OBD pin 16) ----
+    void                           pollVoltage();      // runs on voltThread_
+    std::thread                    voltThread_;
+    std::atomic<bool>              voltStop_{false};
+    std::atomic<float>             batteryV_{-1.0f};   // < 0: unknown
 
     // ---- worker ----
     std::thread                    worker_;

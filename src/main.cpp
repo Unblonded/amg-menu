@@ -25,7 +25,7 @@ int main() {
 #endif
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
 
-    GLFWwindow* win = glfwCreateWindow(1180, 760, "amg-menu — IC204 backup & probe", nullptr, nullptr);
+    GLFWwindow* win = glfwCreateWindow(1180, 760, "amg-menu - IC204 backup & probe", nullptr, nullptr);
     if (!win) { std::fprintf(stderr, "window creation failed\n"); glfwTerminate(); return 1; }
     glfwMakeContextCurrent(win);
     glfwSwapInterval(1); // vsync

@@ -20,7 +20,7 @@ CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel) {
     } else if (auto ms = variants::matchAll(r.current); !ms.empty()) {
         std::string names;
         for (size_t i = 0; i < ms.size(); ++i) names += (i ? " / " : "") + ms[i]->label;
-        r.stateLabel = "ON — " + names;
+        r.stateLabel = "ON - " + names;
         if (ms.size() > 1) r.stateLabel += " (identical bytes, can't tell apart)";
         r.matchedPreset = ms.front()->label;
     } else {
@@ -49,7 +49,7 @@ CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel) {
 
 std::string CodingAnalyzer::summarize(const Result& r) {
     if (r.targetLabel.empty()) return "No target selected.";
-    if (r.diffCount == 0) return "Already matches target '" + r.targetLabel + "' — nothing to change.";
+    if (r.diffCount == 0) return "Already matches target '" + r.targetLabel + "' - nothing to change.";
     std::string s = "To reach '" + r.targetLabel + "', " + std::to_string(r.diffCount) +
                     " byte(s) would change at 0x01D0 offset(s): ";
     for (size_t i = 0; i < r.diffOffsets.size(); ++i) {

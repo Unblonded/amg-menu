@@ -14,6 +14,19 @@ public:
     static constexpr int      kEepromSize = 16384;      // 16 KB
     static constexpr uint32_t kSigOffset  = 0x01C0;     // signature window
     static constexpr uint32_t kCodingOff  = 0x01D0;     // AMG coding window
+    static constexpr int      kChunk      = 16;         // granularity of the protection map
+
+    // Result of a full read. Some IC204 ranges are refused without SecurityAccess
+    // (7F 23 33); those are mapped and skipped rather than failing the backup.
+    struct Dump {
+        std::vector<uint8_t> data;      // kEepromSize bytes; unread chunks are 00
+        std::vector<bool>    readable;  // one flag per kChunk-byte chunk
+        bool empty() const { return data.empty(); }
+        bool complete() const;
+        int  protectedBytes() const;
+        // [start, end) byte ranges that could not be read
+        std::vector<std::pair<int, int>> protectedRanges() const;
+    };
 
     explicit Ic204Backup(UdsClient& uds) : uds_(uds) {}
 
@@ -26,23 +39,25 @@ public:
     // Returns empty on failure. Read-only.
     std::vector<uint8_t> readBytes(uint32_t offset, uint8_t length);
 
-    // Probe the largest block size the ECU will serve (240..16).
+    // Probe the largest block size the ECU will serve (240..16), at the
+    // signature offset, which is known to be readable.
     int probeBlockSize();
 
     // Negative response code of the most recent read (0 if it succeeded or
     // there was no answer). 0x33 = securityAccessDenied.
     uint8_t lastNrc() const { return lastNrc_; }
 
-    // Full 16 KB dump, read twice and compared. `progress(done,total)` is called
-    // as it advances; `cancel` is polled to allow the UI to stop. Returns the full
-    // buffer, or empty if aborted/failed/mismatched. Periodically sends
-    // TesterPresent to hold the session.
-    std::vector<uint8_t> fullRead(std::function<void(int,int)> progress,
-                                  const std::atomic<bool>& cancel);
+    // Full 16 KB dump, read twice and compared (protected ranges are skipped
+    // and recorded in Dump::readable). `progress(done,total)` is called as it
+    // advances; `cancel` is polled to allow the UI to stop. Returns an empty Dump
+    // if aborted, failed, mismatched, or nothing at all was readable.
+    // Periodically sends TesterPresent to hold the session.
+    Dump fullRead(std::function<void(int,int)> progress, const std::atomic<bool>& cancel);
 
-    // Save a dump to disk with a timestamped name under `dir`. Returns the path,
-    // or empty on error.
-    static std::string saveDump(const std::vector<uint8_t>& data,
+    // Save a dump to disk with a timestamped name under `dir`. A partial dump is
+    // named ..._PARTIAL.bin and gets a ..._PARTIAL.txt listing the ranges that
+    // were not read. Returns the .bin path, or empty on error.
+    static std::string saveDump(const Dump& dump,
                                 const std::string& dir,
                                 const std::string& swTag);
 
@@ -50,6 +65,9 @@ private:
     // Every read goes through here: refuses anything outside the 16 KB window.
     UdsClient::Response readMem(uint32_t offset, int length);
     std::vector<uint8_t> readBlockWithFallback(uint32_t offset, int want);
+    // Read [off, off+want) into the dump (pass 0) or compare against it
+    // (verify). Returns false on a hard failure or a mismatch.
+    bool readRange(uint32_t off, int want, Dump& d, bool verify);
     UdsClient& uds_;
     uint8_t    lastNrc_ = 0;
 };

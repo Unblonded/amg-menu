@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <mutex>
 
 // Thin ELM327 driver. Handles AT setup and ISO-TP framing is delegated to the
 // adapter (ELM auto-assembles multi-frame CAN responses). We speak raw hex
@@ -26,6 +27,8 @@ public:
     void disconnect() override;
     bool isConnected() const override { return port_.isOpen(); }
     const char* name() const override { return "ELM327"; }
+    // "ATRV" -> e.g. "12.6V".
+    std::optional<double> batteryVoltage() override;
 
     // Send a raw service request (hex string, e.g. "2214100001D009"); returns the
     // assembled response bytes (service id + data) with the CAN/ISO-TP wrapper
@@ -39,7 +42,8 @@ private:
     // Raw AT command helper (returns the textual reply lines joined). Private on
     // purpose: it bypasses the read-only allowlist, so only fixed setup
     // commands built in this file may go through it.
-    std::string at(const std::string& cmd, int timeoutMs = 1500);
+    std::string at(const std::string& cmd, int timeoutMs = 1500, bool quiet = false);
+    static std::optional<double> parseVolts(const std::string& reply);
     // Discard any bytes still arriving from an earlier command so a late reply
     // can't be taken as the answer to the next one.
     void drainInput();
@@ -50,6 +54,9 @@ private:
     static std::vector<uint8_t> parseHexResponse(const std::string& raw);
 
     SerialPort  port_;
+    // Serialises request()/batteryVoltage() from the worker and the voltage
+    // poller. Recursive because request() and connect() call at().
+    std::recursive_mutex ioLock_;
     Config      cfg_;
     int         defaultTimeoutMs_ = 2000;
     static constexpr int kPendingRetries = 3;

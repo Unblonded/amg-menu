@@ -54,6 +54,7 @@ add_executable(amg-menu
     src/main.cpp
     src/app/App.cpp
     src/util/Log.cpp
+    src/util/ExePath.cpp
     src/transport/SerialPort.cpp
     src/transport/Elm327.cpp
     src/transport/OpenPortParser.cpp

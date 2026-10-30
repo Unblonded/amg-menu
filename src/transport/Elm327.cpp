@@ -34,13 +34,15 @@ void Elm327::drainInput() {
     }
 }
 
-std::string Elm327::at(const std::string& cmd, int timeoutMs) {
+std::string Elm327::at(const std::string& cmd, int timeoutMs, bool quiet) {
+    std::lock_guard<std::recursive_mutex> lk(ioLock_);
     if (!port_.isOpen()) return {};
     drainInput();
     std::string line = cmd + "\r";
     port_.write(line);
-    Log::instance().tx("AT> " + cmd);
+    if (!quiet) Log::instance().tx("AT> " + cmd);
     std::string reply = readUntilPrompt(timeoutMs);
+    if (quiet) return reply;
     // Tidy: drop CRs and the trailing prompt for the log.
     std::string tidy = reply;
     tidy.erase(std::remove(tidy.begin(), tidy.end(), '\r'), tidy.end());
@@ -51,7 +53,22 @@ std::string Elm327::at(const std::string& cmd, int timeoutMs) {
     return reply;
 }
 
+std::optional<double> Elm327::parseVolts(const std::string& reply) {
+    auto digit = reply.find_first_of("0123456789");
+    if (digit == std::string::npos) return std::nullopt;
+    double v = std::atof(reply.c_str() + digit);
+    if (v <= 0.0 || v > 40.0) return std::nullopt;
+    return v;
+}
+
+std::optional<double> Elm327::batteryVoltage() {
+    std::lock_guard<std::recursive_mutex> lk(ioLock_);
+    if (!port_.isOpen()) return std::nullopt;
+    return parseVolts(at("ATRV", 1000, true));
+}
+
 bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
+    std::lock_guard<std::recursive_mutex> lk(ioLock_);
     cfg_ = cfg;
     if (!port_.open(device, baud)) return false;
 
@@ -62,7 +79,7 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
     at("ATE0");               // echo off
     std::string v = at("ATI");
     if (v.find("ELM") == std::string::npos && v.find("OBD") == std::string::npos) {
-        Log::instance().error("Adapter did not identify as an ELM327 — not continuing.");
+        Log::instance().error("Adapter did not identify as an ELM327 - not continuing.");
         port_.close();
         return false;
     }
@@ -83,12 +100,10 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
     }
     // Supply voltage at the OBD port (pin 16). Reads don't change the cluster,
     // but a sagging battery can reset ECUs mid-session.
-    std::string rv = at("ATRV");
-    auto digit = rv.find_first_of("0123456789");
-    double volts = digit != std::string::npos ? std::atof(rv.c_str() + digit) : 0.0;
+    double volts = parseVolts(at("ATRV")).value_or(0.0);
     if (volts > 1.0 && volts < 12.2) {
         char b[96];
-        std::snprintf(b, sizeof(b), "Battery at %.1f V — connect a charger before reading.", volts);
+        std::snprintf(b, sizeof(b), "Battery at %.1f V - connect a charger before reading.", volts);
         Log::instance().warn(b);
     }
     Log::instance().good("ELM327 adapter online.");
@@ -96,6 +111,7 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
 }
 
 void Elm327::disconnect() {
+    std::lock_guard<std::recursive_mutex> lk(ioLock_);
     if (port_.isOpen()) {
         at("ATPC", 500); // protocol close
         port_.close();
@@ -154,6 +170,7 @@ std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw) {
 }
 
 std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
+    std::lock_guard<std::recursive_mutex> lk(ioLock_);
     if (!port_.isOpen()) return {};
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
@@ -179,7 +196,7 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
         at("ATAT0");                                  // adaptive timing off
         at("ATSTFF");                                 // max wait (~1 s per frame)
         for (int i = 0; i < kPendingRetries && isPending(bytes); ++i) {
-            Log::instance().info("  7F .. 78 (pending) — re-sending with long timeout…");
+            Log::instance().info("  7F .. 78 (pending) - re-sending with long timeout...");
             bytes = exchange(hexPdu, std::max(to, 5000));
         }
         at("ATST32");                                 // back to defaults

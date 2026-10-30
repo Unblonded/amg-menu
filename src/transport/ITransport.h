@@ -2,6 +2,7 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <optional>
 
 // Abstraction over a diagnostic adapter. A transport takes a raw UDS service
 // request as a hex string (e.g. "2314100001D009") and returns the assembled
@@ -17,6 +18,11 @@ public:
     virtual bool isConnected() const = 0;
     virtual void disconnect() = 0;
     virtual const char* name() const = 0;
+
+    // Volts at OBD pin 16 (the car battery), measured by the adapter itself:
+    // nothing is sent on the car's bus. Thread-safe against request().
+    // nullopt if the adapter didn't answer.
+    virtual std::optional<double> batteryVoltage() = 0;
 
     // READ-ONLY service allowlist shared by every transport: session control
     // (subfn 1/3 only), ReadDTC/ReadData/ReadMemory, SecurityAccess and

@@ -21,6 +21,12 @@ transports (OpenPort and ELM327) additionally refuse any non-read service at the
 - **Load a CBF** description file (read-only) and cross-check the identified SW
   against the identifiers embedded in it.
 - **Full EEPROM backup** → read twice, compared, then saved as a timestamped `.bin` under `./backups`.
+  Some ranges (e.g. `0x0000`–`0x01BF`) are refused without SecurityAccess
+  (`7F 23 33`). Those are mapped to 16-byte precision and skipped, and the rest
+  is saved as `..._PARTIAL.bin` with a `..._PARTIAL.txt` listing the gaps (filled
+  with `00`; never write a partial file back to a cluster).
+- **Battery voltage** in the header, measured by the adapter at OBD pin 16
+  (`atr 16` on OpenPort, `ATRV` on ELM327) every 3 s, also during a backup.
 - **Probe `0x1D0`**: read the live 9-byte coding window, classify it against a
   table of known display presets, and log exactly which byte offsets differ from
   a chosen target (e.g. `COLOR_3POT_AIR`).
@@ -50,7 +56,8 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
 
 - Run the car on a battery charger; a stable supply matters even for reads.
   The app won't touch the car until you tick the vehicle checklist (stationary,
-  engine off, ignition on, charger connected). On ELM327 it also warns below 12.2 V.
+  engine off, ignition on, charger connected). The header shows the live battery
+  voltage, and the app warns before a backup or probe below 12.2 V.
 - Both transports always refuse every non-read service. There is no setting to
   turn that off, and the raw ELM327 AT-command path is private to the adapter
   setup code.

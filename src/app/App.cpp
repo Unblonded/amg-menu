@@ -4,6 +4,7 @@
 #include "flow/ClusterVariants.h"
 #include "util/Log.h"
 #include "util/Hex.h"
+#include "util/ExePath.h"
 
 #include "imgui.h"
 #include <functional>
@@ -16,8 +17,13 @@
 
 namespace fs = std::filesystem;
 
+static long long nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 App::App() {
-    std::snprintf(backupDir_, sizeof(backupDir_), "%s", "./backups");
+    std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", exepath::dir().c_str());
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
         [this](const SeedKeyRequest& r) { return onKeyRequest(r); });
     uds_.setSeedKeyProvider(provider_.get());
@@ -27,10 +33,33 @@ App::App() {
     for (size_t i = 0; i < t.size(); ++i)
         if (t[i].label == "COLOR_3POT_AIR") { targetIdx_ = static_cast<int>(i); break; }
     Log::instance().info("amg-menu ready. READ-ONLY build: backup + probe only, no writes.");
+    voltThread_ = std::thread([this] { pollVoltage(); });
     startDetect();
 }
 
+void App::pollVoltage() {
+    // Every 3 s while connected, including during a backup: the transports lock
+    // each call, so a voltage read slots in between two car requests.
+    long long next = 0;
+    bool wasConnected = false;
+    while (!voltStop_.load()) {
+        if (!connected_.load()) {
+            batteryV_.store(-1.0f);
+            wasConnected = false;
+        } else if (!wasConnected || nowMs() >= next) {
+            ITransport* t = active_.load();
+            auto v = t ? t->batteryVoltage() : std::nullopt;
+            if (connected_.load()) batteryV_.store(v ? static_cast<float>(*v) : -1.0f);
+            next = nowMs() + 3000;
+            wasConnected = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 App::~App() {
+    voltStop_.store(true);
+    if (voltThread_.joinable()) voltThread_.join();
     cancel_.store(true);
     { // release a worker that might be blocked on a key
         std::lock_guard<std::mutex> lk(kx_.m);
@@ -38,7 +67,7 @@ App::~App() {
         kx_.cv.notify_all();
     }
     if (worker_.joinable()) worker_.join();
-    if (connected_.load() && active_) uds_.enterDefaultSession(); // re-lock the cluster
+    if (connected_.load() && active_.load()) uds_.enterDefaultSession(); // re-lock the cluster
     elm_.disconnect();
     op_.disconnect();
 }
@@ -46,13 +75,13 @@ App::~App() {
 // ---------------------------------------------------------------- worker glue
 
 void App::runOnWorker(std::function<void()> fn, const char* name) {
-    if (busy_.load()) { Log::instance().warn("Busy — finish the current action first."); return; }
+    if (busy_.load()) { Log::instance().warn("Busy - finish the current action first."); return; }
     if (worker_.joinable()) worker_.join();
     cancel_.store(false);
     busy_.store(true);
     { std::lock_guard<std::mutex> lk(actionMtx_); currentAction_ = name; }
     worker_ = std::thread([this, fn, name]() {
-        Log::instance().info(std::string("▶ ") + name);
+        Log::instance().info(std::string("> ") + name);
         try { fn(); }
         catch (const std::exception& e) { Log::instance().error(std::string("Exception: ") + e.what()); }
         catch (...) { Log::instance().error("Unknown exception in worker."); }
@@ -85,21 +114,27 @@ std::optional<std::array<uint8_t, 8>> App::onKeyRequest(const SeedKeyRequest& re
 bool App::unlockBoth() {
     const std::string& sw = identifiedSw_;
     uds_.enterExtendedSession();
-    Log::instance().info("SecurityAccess level 9 (27 09)…");
-    if (!uds_.securityAccess(0x09, 0x0A, 9, sw)) { Log::instance().error("Level 9 not opened — stopped."); return false; }
-    Log::instance().info("SecurityAccess level 0D (27 0D)…");
-    if (!uds_.securityAccess(0x0D, 0x0E, 13, sw)) { Log::instance().error("Level 0D not opened — stopped."); return false; }
+    Log::instance().info("SecurityAccess level 9 (27 09)...");
+    if (!uds_.securityAccess(0x09, 0x0A, 9, sw)) { Log::instance().error("Level 9 not opened - stopped."); return false; }
+    Log::instance().info("SecurityAccess level 0D (27 0D)...");
+    if (!uds_.securityAccess(0x0D, 0x0E, 13, sw)) { Log::instance().error("Level 0D not opened - stopped."); return false; }
     return true;
 }
 
 bool App::openForReads(Ic204Backup& io) {
+    float v = batteryV_.load();
+    if (v >= 5.0f && v < 12.2f) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "Battery at %.1f V - connect a charger; the cluster may reset mid-read.", v);
+        Log::instance().warn(b);
+    }
     uds_.enterExtendedSession();
     if (io.verifySignature()) return true;
     if (io.lastNrc() != 0x33) {
-        Log::instance().error("Signature check at 0x01C0 failed — stopped.");
+        Log::instance().error("Signature check at 0x01C0 failed - stopped.");
         return false;
     }
-    Log::instance().warn("Cluster refused the read without SecurityAccess (7F 23 33) — "
+    Log::instance().warn("Cluster refused the read without SecurityAccess (7F 23 33) - "
                          "falling back to unlock.");
     return unlockBoth() && io.verifySignature();
 }
@@ -130,7 +165,7 @@ void App::startConnect() {
         cfg.rxId    = *rx;
         cfg.canBaud = canBaud_;
         runOnWorker([this, dev, cfg]() {
-            if (op_.open(dev, cfg)) { active_ = &op_; uds_.setTransport(active_); connected_.store(true); }
+            if (op_.open(dev, cfg)) { active_ = &op_; uds_.setTransport(&op_); connected_.store(true); }
             else connected_.store(false);
         }, "Connect (OpenPort 2.0)");
     } else {
@@ -140,7 +175,7 @@ void App::startConnect() {
         std::snprintf(b, sizeof(b), "%03X", *rx); cfg.rxFilter = b;
         int baud = baud_;
         runOnWorker([this, dev, cfg, baud]() {
-            if (elm_.connect(dev, baud, cfg)) { active_ = &elm_; uds_.setTransport(active_); connected_.store(true); }
+            if (elm_.connect(dev, baud, cfg)) { active_ = &elm_; uds_.setTransport(&elm_); connected_.store(true); }
             else connected_.store(false);
         }, "Connect (ELM327)");
     }
@@ -148,9 +183,9 @@ void App::startConnect() {
 
 void App::startDisconnect() {
     runOnWorker([this]() {
-        if (active_) { uds_.enterDefaultSession(); active_->disconnect(); }
+        connected_.store(false);                 // stop the voltage poller first
+        if (ITransport* t = active_.load()) { uds_.enterDefaultSession(); t->disconnect(); }
         active_ = nullptr; uds_.setTransport(nullptr);
-        connected_.store(false);
     }, "Disconnect");
 }
 
@@ -197,7 +232,7 @@ void App::startIdentify() {
             }
             if (digits.size() >= 10) {
                 identifiedSw_ = digits.substr(0, 10);
-                char b[48]; std::snprintf(b, sizeof(b), "✓ SW0 = %s (via 22 %04X)",
+                char b[48]; std::snprintf(b, sizeof(b), "SW0 = %s (via 22 %04X)",
                                           identifiedSw_.c_str(), did);
                 Log::instance().good(b);
                 if (cbf_.loaded())
@@ -224,7 +259,7 @@ void App::startBackup() {
         if (dump.empty()) { Log::instance().warn("Backup produced no data."); return; }
         try { fs::create_directories(backupDir_); } catch (...) {}
         std::string path = Ic204Backup::saveDump(dump, backupDir_, identifiedSw_);
-        lastDump_       = std::move(dump);
+        lastDump_       = std::move(dump.data);
         lastBackupPath_ = path;
     }, "Full EEPROM backup");
 }
@@ -259,9 +294,26 @@ void App::drawHeaderBar() {
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::TextColored(theme::kMuted, "  IC204 EEPROM backup + coding probe");
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 150);
-    if (connected_.load()) ImGui::TextColored(theme::kGood, "● connected");
-    else                   ImGui::TextColored(theme::kMuted, "○ offline");
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 330);
+    if (connected_.load()) {
+        // Battery at OBD pin 16, measured by the adapter.
+        float v = batteryV_.load();
+        if (v < 0.0f) {
+            ImGui::TextColored(theme::kMuted, "Battery  --.- V");
+        } else if (v < 5.0f) {
+            ImGui::TextColored(theme::kMuted, "Battery: no OBD power");
+        } else {
+            ImVec4 col = v < 11.8f ? theme::kError : v < 12.2f ? theme::kWarn : theme::kGood;
+            ImGui::TextColored(col, "Battery %5.2f V", v);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Measured by the adapter at OBD pin 16, every 3 s.\n"
+                                  "Below 12.2 V: connect a charger before reading.");
+        }
+        ImGui::SameLine(0, 24);
+        ImGui::TextColored(theme::kGood, "* connected");
+    } else {
+        ImGui::TextColored(theme::kMuted, "o offline");
+    }
     ImGui::Dummy(ImVec2(0, 2));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
     ImGui::TextWrapped("Read-only build: identifies, backs up the full 16 KB EEPROM "
@@ -280,7 +332,7 @@ void App::drawConnectionPanel() {
     ImGui::TextUnformatted("Adapter:");
     ImGui::SameLine();
     if (detecting) {
-        ImGui::TextColored(theme::kAccent, "detecting…");
+        ImGui::TextColored(theme::kAccent, "detecting...");
     } else if (haveDevice) {
         char line[320];
         if (transport_ == Transport::OpenPort2)
@@ -299,7 +351,7 @@ void App::drawConnectionPanel() {
         ImGui::TextColored(theme::kMuted, "  auto-detected: %s", detected_.description.c_str());
     else if (!detecting && detectRan_ && !haveDevice)
         ImGui::TextColored(theme::kMuted, "  Plug the adapter in (pair it first if Bluetooth), "
-                                          "then Re-detect — or set it under Manual settings.");
+                                          "then Re-detect - or set it under Manual settings.");
 
     ImGui::Dummy(ImVec2(0, 2));
     if (!connected_.load()) {
@@ -375,7 +427,7 @@ void App::drawCbfPanel() {
     ImGui::InputTextWithHint("##cbf", "path to .cbf", cbfPath_, sizeof(cbfPath_));
     ImGui::SameLine();
     ImGui::BeginDisabled(busy());
-    if (ImGui::Button("Browse…")) {
+    if (ImGui::Button("Browse...")) {
         if (auto path = filedialog::openFile("Choose a CBF description file", "cbf")) {
             std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", path->c_str());
             cbf_.load(cbfPath_);
@@ -387,7 +439,7 @@ void App::drawCbfPanel() {
 
     if (cbf_.loaded()) {
         const auto& in = cbf_.info();
-        ImGui::TextColored(theme::kMuted, "%s  —  %zu bytes,  %zu identifiers",
+        ImGui::TextColored(theme::kMuted, "%s  -  %zu bytes,  %zu identifiers",
                            in.cbfName.c_str(), in.sizeBytes, in.identifiers.size());
         if (!in.identifiers.empty() && ImGui::TreeNode("Part-number identifiers")) {
             for (const auto& id : in.identifiers) ImGui::BulletText("%s", id.c_str());
@@ -417,7 +469,7 @@ void App::drawActionsPanel() {
         float frac = (t > 0) ? (float)d / (float)t : 0.0f;
         std::string act; { std::lock_guard<std::mutex> lk(actionMtx_); act = currentAction_; }
         ImGui::Dummy(ImVec2(0, 2));
-        ImGui::TextColored(theme::kAccent, "%s…", act.c_str());
+        ImGui::TextColored(theme::kAccent, "%s...", act.c_str());
         if (t > 0) {
             char ov[32]; std::snprintf(ov, sizeof(ov), "%d / %d", d, t);
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, theme::kAccent);

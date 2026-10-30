@@ -31,6 +31,9 @@ public:
     void disconnect() override;
     bool isConnected() const override { return port_.isOpen() && channelOpen_; }
     const char* name() const override { return "OpenPort 2.0"; }
+    // "atr 16" -> "arr 16 <millivolts>". On USB power alone (not plugged into
+    // the car) it reads about 0.1 V.
+    std::optional<double> batteryVoltage() override;
 
 private:
     // text command helpers

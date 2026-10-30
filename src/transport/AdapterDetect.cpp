@@ -155,7 +155,7 @@ Result detect(const std::atomic<bool>& cancel) {
         if (cancel.load()) { Log::instance().warn("Auto-detect cancelled."); return res; }
         // No USB ids and no USB-looking name: most likely Bluetooth.
         bool slowLink = p.vid < 0 && !nameHas(p.path, {"usb", "tty", "slab"});
-        Log::instance().info("  probing " + p.path + (slowLink ? " (Bluetooth?)" : "") + "…");
+        Log::instance().info("  probing " + p.path + (slowLink ? " (Bluetooth?)" : "") + "...");
         if (auto elm = probeElm(p.path, slowLink, cancel)) {
             res.kind   = Result::Kind::Elm327;
             res.device = p.path;

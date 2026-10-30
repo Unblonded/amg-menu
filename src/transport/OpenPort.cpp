@@ -24,7 +24,7 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
     channelOpen_ = false;
     if (!port_.open(device, 115200)) return false;
 
-    Log::instance().info("OpenPort: bringing up link (read-only)…");
+    Log::instance().info("OpenPort: bringing up link (read-only)...");
     // Flush any half-typed line in the adapter with a harmless command. Never
     // send a bare CR here: if the selected port is actually an ELM327, a bare CR
     // repeats its last command, which could be a write left by another app.
@@ -34,7 +34,7 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
 
     std::string ver = command("ati", "ari");
     if (ver.empty()) {
-        Log::instance().error("OpenPort did not answer 'ati' — is this an OpenPort 2.0? "
+        Log::instance().error("OpenPort did not answer 'ati' - is this an OpenPort 2.0? "
                               "(For an ELM327, choose ELM327 as the adapter.)");
         port_.close();
         return false;
@@ -70,7 +70,7 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
         if (!r.empty()) { Log::instance().good("IC204 responds (gateway awake)."); return true; }
         if (i < 2) sleepMs(300);
     }
-    Log::instance().warn("IC204 did not answer TesterPresent — check adapter/bus/segment.");
+    Log::instance().warn("IC204 did not answer TesterPresent - check adapter/bus/segment.");
     return true; // link is up even if the wake probe was quiet
 }
 
@@ -89,6 +89,19 @@ void OpenPort::disconnect() {
     channelOpen_ = false;
     port_.close();
     Log::instance().info("OpenPort disconnected.");
+}
+
+// ---------------------------------------------------------------- voltage
+
+std::optional<double> OpenPort::batteryVoltage() {
+    std::lock_guard<std::mutex> lk(ioLock_);
+    if (!port_.isOpen()) return std::nullopt;
+    port_.write("atr 16\r\n");          // read-only: atr reads a pin, atv (never sent) drives one
+    std::string r = waitText("arr", 1000);
+    unsigned pin = 0, mv = 0;
+    if (r.empty() || std::sscanf(r.c_str(), "arr %u %u", &pin, &mv) != 2 || pin != 16)
+        return std::nullopt;
+    return mv / 1000.0;
 }
 
 // ---------------------------------------------------------------- text cmds
@@ -257,7 +270,8 @@ void OpenPort::pumpOnce(int timeoutMs) {
         auto item = parser_.poll();
         if (item.kind == OpenPortParser::Item::Kind::None) return;
         if (item.kind == OpenPortParser::Item::Kind::Text) {
-            if (item.line.rfind("aro", 0) != 0) Log::instance().rx("OP> " + item.line);
+            if (item.line.rfind("aro", 0) != 0 && item.line.rfind("arr", 0) != 0)
+                Log::instance().rx("OP> " + item.line);
             textQ_.push_back(item.line);
         } else {
             handlePacket(item);
@@ -317,7 +331,7 @@ std::vector<uint8_t> OpenPort::request(const std::string& hexPdu, int timeoutMs)
         // 7F xx 78 = responsePending -> keep waiting
         if (resp.size() >= 3 && resp[0] == 0x7F && resp[2] == 0x78) {
             if (++pending > kPendingRetries) { Log::instance().warn("responsePending gave up."); return {}; }
-            Log::instance().info("  7F .. 78 (pending, extending)…");
+            Log::instance().info("  7F .. 78 (pending, extending)...");
             deadline = nowMs() + std::max(5000, to);
             continue;
         }

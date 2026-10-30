@@ -45,13 +45,13 @@ UdsClient::Response UdsClient::transact(const std::string& hexPdu, int timeoutMs
 bool UdsClient::enterExtendedSession() {
     auto r = transact("1003");
     if (r.ok && r.sid == 0x50) { Log::instance().good("Extended session (50 03)."); return true; }
-    Log::instance().warn("Extended session request not granted — continuing.");
+    Log::instance().warn("Extended session request not granted - continuing.");
     return false;
 }
 
 void UdsClient::enterDefaultSession() {
     auto r = transact("1001", 1000);
-    if (r.ok && r.sid == 0x50) Log::instance().info("Default session (50 01) — cluster re-locked.");
+    if (r.ok && r.sid == 0x50) Log::instance().info("Default session (50 01) - cluster re-locked.");
 }
 
 UdsClient::Response UdsClient::readDataByIdentifier(uint16_t did) {
@@ -93,7 +93,7 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
     auto sr = transact(req);
     if (!sr.ok) {
         Log::instance().error("SecurityAccess: seed refused (" + sr.note + ")." +
-                              (sr.nrc == 0x37 ? " The cluster wants a delay — wait ~10 min "
+                              (sr.nrc == 0x37 ? " The cluster wants a delay - wait ~10 min "
                                                 "with ignition on, then retry." : ""));
         return false;
     }
@@ -107,14 +107,14 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
     bool zeroSeed = true;
     for (int i = 0; i < 8; ++i) { kr.seed[i] = sr.data[1 + i]; if (kr.seed[i]) zeroSeed = false; }
     if (zeroSeed) {                       // ISO 14229: level already unlocked
-        Log::instance().good("  seed is all zero — already unlocked, no key sent.");
+        Log::instance().good("  seed is all zero - already unlocked, no key sent.");
         return true;
     }
     Log::instance().info("  seed = " + hexu::toHex(std::vector<uint8_t>(kr.seed.begin(), kr.seed.end())));
 
     auto key = provider_->computeKey(kr);
     if (!key) {
-        Log::instance().warn("SecurityAccess: key not provided — unlock aborted.");
+        Log::instance().warn("SecurityAccess: key not provided - unlock aborted.");
         return false;
     }
     std::string pdu;
