@@ -921,7 +921,6 @@ void App::drawWritePanel() {
     ImGui::BeginDisabled(!canRestore);
     if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
     ImGui::EndDisabled();
-    ImGui::SameLine();
     ImGui::TextColored(theme::kMuted, "preset: %s", tgt.label.c_str());
 
     drawWriteConfirmModal();
