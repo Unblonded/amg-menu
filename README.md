@@ -12,6 +12,11 @@ transports (OpenPort and ELM327) additionally refuse any non-read service at the
 
 - **Connect** over a **Tactrix OpenPort 2.0** (native `ar` protocol, direct CAN
   @ 500 kbit/s) or a generic **ELM327**.
+- **Auto-detects the adapter** on startup (or with **Re-detect**): an OpenPort
+  by its USB ids alone; an ELM327 (USB or Bluetooth) by a careful `ATI` probe
+  that finds the baud rate too. Only ports that look like OBD adapters are
+  probed, and the probe talks to the adapter, never to the car. You can still
+  override everything under **Manual settings**.
 - **Identify SW0** via `22 F121` (with fallbacks) — the 10-digit SW part number.
 - **Load a CBF** description file (read-only) and cross-check the identified SW
   against the identifiers embedded in it.

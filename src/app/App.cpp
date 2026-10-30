@@ -6,6 +6,7 @@
 
 #include "imgui.h"
 #include <functional>
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <cstring>
@@ -20,12 +21,12 @@ App::App() {
         [this](const SeedKeyRequest& r) { return onKeyRequest(r); });
     uds_.setSeedKeyProvider(provider_.get());
     devices_ = SerialPort::list();
-    if (!devices_.empty()) deviceIdx_ = 0;
     // Default target to the AIRMATIC 3-pot colour preset if present.
     const auto& t = variants::table();
     for (size_t i = 0; i < t.size(); ++i)
         if (t[i].label == "COLOR_3POT_AIR") { targetIdx_ = static_cast<int>(i); break; }
     Log::instance().info("amg-menu ready. READ-ONLY build: backup + probe only, no writes.");
+    startDetect();
 }
 
 App::~App() {
@@ -140,6 +141,31 @@ void App::startDisconnect() {
     }, "Disconnect");
 }
 
+void App::startDetect() {
+    runOnWorker([this]() {
+        auto r = adapter_detect::detect(cancel_);
+        std::lock_guard<std::mutex> lk(detectMtx_);
+        pendingDetect_ = r;
+        detectReady_.store(true);
+    }, "Auto-detect adapter");
+}
+
+void App::applyDetect() {
+    { std::lock_guard<std::mutex> lk(detectMtx_); detected_ = pendingDetect_; }
+    detectRan_ = true;
+    devices_ = SerialPort::list();
+    if (detected_.kind == adapter_detect::Result::Kind::None) return;
+    auto it = std::find(devices_.begin(), devices_.end(), detected_.device);
+    if (it == devices_.end()) { devices_.push_back(detected_.device); it = devices_.end() - 1; }
+    deviceIdx_ = static_cast<int>(it - devices_.begin());
+    if (detected_.kind == adapter_detect::Result::Kind::OpenPort) {
+        transport_ = Transport::OpenPort2;
+    } else {
+        transport_ = Transport::Elm327;
+        baud_      = detected_.baud;
+    }
+}
+
 void App::startIdentify() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
@@ -234,6 +260,53 @@ void App::drawHeaderBar() {
 
 void App::drawConnectionPanel() {
     sectionTitle("Connection");
+
+    // Auto-detected adapter (type, port and baud), with manual override below.
+    bool detecting = false;
+    { std::lock_guard<std::mutex> lk(actionMtx_); detecting = currentAction_ == "Auto-detect adapter"; }
+    bool haveDevice = deviceIdx_ >= 0 && deviceIdx_ < (int)devices_.size();
+    ImGui::TextUnformatted("Adapter:");
+    ImGui::SameLine();
+    if (detecting) {
+        ImGui::TextColored(theme::kAccent, "detecting…");
+    } else if (haveDevice) {
+        char line[320];
+        if (transport_ == Transport::OpenPort2)
+            std::snprintf(line, sizeof(line), "OpenPort 2.0 on %s", devices_[deviceIdx_].c_str());
+        else
+            std::snprintf(line, sizeof(line), "ELM327 on %s @ %d", devices_[deviceIdx_].c_str(), baud_);
+        ImGui::TextColored(theme::kGood, "%s", line);
+    } else {
+        ImGui::TextColored(theme::kWarn, detectRan_ ? "none found" : "not detected yet");
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy() || connected_.load());
+    if (ImGui::SmallButton("Re-detect")) startDetect();
+    ImGui::EndDisabled();
+    if (!detecting && detected_.kind != adapter_detect::Result::Kind::None)
+        ImGui::TextColored(theme::kMuted, "  auto-detected: %s", detected_.description.c_str());
+    else if (!detecting && detectRan_ && !haveDevice)
+        ImGui::TextColored(theme::kMuted, "  Plug the adapter in (pair it first if Bluetooth), "
+                                          "then Re-detect — or set it under Manual settings.");
+
+    ImGui::Dummy(ImVec2(0, 2));
+    if (!connected_.load()) {
+        ImGui::BeginDisabled(busy() || !haveDevice);
+        if (ImGui::Button("Connect", ImVec2(120, 0))) startConnect();
+        ImGui::EndDisabled();
+    } else {
+        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(busy() || !vehicleConfirmed_);
+        if (ImGui::Button("Identify SW", ImVec2(120, 0))) startIdentify();
+        ImGui::EndDisabled();
+    }
+    if (!busy() && !identifiedSw_.empty()) { // worker may be writing it while busy
+        ImGui::SameLine();
+        ImGui::TextColored(theme::kGood, "SW %s", identifiedSw_.c_str());
+    }
+
+    if (!ImGui::TreeNode("Manual settings")) { ImGui::Dummy(ImVec2(0, 6)); return; }
     ImGui::BeginDisabled(busy() || connected_.load());
 
     // Transport selector.
@@ -265,7 +338,7 @@ void App::drawConnectionPanel() {
         ImGui::SameLine(); ImGui::TextColored(theme::kMuted, "(hex, CAN 500k)");
     } else {
         ImGui::SetNextItemWidth(110);
-        const int bauds[] = {38400, 57600, 115200, 230400};
+        const int bauds[] = {9600, 38400, 57600, 115200, 230400};
         char bbuf[16]; std::snprintf(bbuf, sizeof(bbuf), "%d", baud_);
         if (ImGui::BeginCombo("baud", bbuf)) {
             for (int b : bauds) {
@@ -277,25 +350,10 @@ void App::drawConnectionPanel() {
         ImGui::SameLine(); ImGui::SetNextItemWidth(70); ImGui::InputText("tx id", elmTx_, sizeof(elmTx_));
         ImGui::SameLine(); ImGui::SetNextItemWidth(70); ImGui::InputText("rx id", elmRx_, sizeof(elmRx_));
     }
+    ImGui::TextColored(theme::kMuted, "CAN ids are the cluster's (60A/481), not the adapter's.");
 
     ImGui::EndDisabled();
-
-    ImGui::Dummy(ImVec2(0, 2));
-    if (!connected_.load()) {
-        ImGui::BeginDisabled(busy());
-        if (ImGui::Button("Connect", ImVec2(120, 0))) startConnect();
-        ImGui::EndDisabled();
-    } else {
-        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(busy() || !vehicleConfirmed_);
-        if (ImGui::Button("Identify SW", ImVec2(120, 0))) startIdentify();
-        ImGui::EndDisabled();
-    }
-    if (!busy() && !identifiedSw_.empty()) { // worker may be writing it while busy
-        ImGui::SameLine();
-        ImGui::TextColored(theme::kGood, "SW %s", identifiedSw_.c_str());
-    }
+    ImGui::TreePop();
     ImGui::Dummy(ImVec2(0, 6));
 }
 
@@ -495,6 +553,7 @@ void App::drawKeyModal() {
 }
 
 void App::draw() {
+    if (detectReady_.exchange(false)) applyDetect();
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);

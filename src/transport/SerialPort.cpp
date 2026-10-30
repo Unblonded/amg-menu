@@ -13,6 +13,7 @@ int SerialPort::write(const std::string&) { return -1; }
 int SerialPort::write(const uint8_t*, size_t) { return -1; }
 int SerialPort::read(std::vector<uint8_t>&, int) { return -1; }
 std::vector<std::string> SerialPort::list() { return {}; }
+std::vector<SerialPort::PortInfo> SerialPort::listDetailed() { return {}; }
 
 #else
 #include <fcntl.h>
@@ -22,6 +23,14 @@ std::vector<std::string> SerialPort::list() { return {}; }
 #include <poll.h>
 #include <dirent.h>
 #include <cstring>
+#include <cstdlib>
+#include <climits>
+#include <fstream>
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/serial/IOSerialKeys.h>
+#endif
 
 SerialPort::~SerialPort() { close(); }
 
@@ -123,5 +132,79 @@ std::vector<std::string> SerialPort::list() {
     ::closedir(d);
     return devs;
 }
+
+#if defined(__APPLE__)
+// Search the device and its parents in the IORegistry for an integer property.
+static int registryInt(io_registry_entry_t e, const char* key) {
+    CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+    CFTypeRef v = IORegistryEntrySearchCFProperty(
+        e, kIOServicePlane, k, kCFAllocatorDefault,
+        kIORegistryIterateRecursively | kIORegistryIterateParents);
+    CFRelease(k);
+    int out = -1;
+    if (v) {
+        if (CFGetTypeID(v) == CFNumberGetTypeID())
+            CFNumberGetValue(static_cast<CFNumberRef>(v), kCFNumberIntType, &out);
+        CFRelease(v);
+    }
+    return out;
+}
+
+std::vector<SerialPort::PortInfo> SerialPort::listDetailed() {
+    std::vector<PortInfo> out;
+    io_iterator_t it = 0;
+    // MACH_PORT_NULL selects the default main port on every macOS version.
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching(kIOSerialBSDServiceValue),
+                                     &it) != KERN_SUCCESS)
+        return out;
+    io_object_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        CFTypeRef p = IORegistryEntryCreateCFProperty(svc, CFSTR(kIOCalloutDeviceKey),
+                                                      kCFAllocatorDefault, 0);
+        char buf[PATH_MAX];
+        if (p && CFGetTypeID(p) == CFStringGetTypeID() &&
+            CFStringGetCString(static_cast<CFStringRef>(p), buf, sizeof(buf), kCFStringEncodingUTF8)) {
+            PortInfo info;
+            info.path = buf;
+            info.vid  = registryInt(svc, "idVendor");
+            info.pid  = registryInt(svc, "idProduct");
+            out.push_back(info);
+        }
+        if (p) CFRelease(p);
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    return out;
+}
+#else
+// Linux: walk up from /sys/class/tty/<name>/device to the USB device node.
+static int sysfsHex(const std::string& dir, const char* file) {
+    std::ifstream f(dir + "/" + file);
+    std::string s;
+    if (!(f >> s)) return -1;
+    return static_cast<int>(std::strtol(s.c_str(), nullptr, 16));
+}
+
+std::vector<SerialPort::PortInfo> SerialPort::listDetailed() {
+    std::vector<PortInfo> out;
+    for (const auto& path : list()) {
+        PortInfo info;
+        info.path = path;
+        std::string name = path.substr(path.find_last_of('/') + 1);
+        char real[PATH_MAX];
+        std::string link = "/sys/class/tty/" + name + "/device";
+        if (::realpath(link.c_str(), real)) {
+            std::string dir = real;
+            for (int up = 0; up < 5 && info.vid < 0 && dir.size() > 1; ++up) {
+                info.vid = sysfsHex(dir, "idVendor");
+                info.pid = sysfsHex(dir, "idProduct");
+                dir = dir.substr(0, dir.find_last_of('/'));
+            }
+        }
+        out.push_back(info);
+    }
+    return out;
+}
+#endif
 
 #endif

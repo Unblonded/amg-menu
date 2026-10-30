@@ -55,6 +55,7 @@ add_executable(amg-menu
     src/transport/Elm327.cpp
     src/transport/OpenPortParser.cpp
     src/transport/OpenPort.cpp
+    src/transport/AdapterDetect.cpp
     src/uds/UdsClient.cpp
     src/cbf/CbfFile.cpp
     src/flow/Ic204Backup.cpp
@@ -66,5 +67,6 @@ target_compile_definitions(amg-menu PRIVATE GL_SILENCE_DEPRECATION)
 
 if(APPLE)
     target_link_libraries(amg-menu PRIVATE
-        "-framework Cocoa" "-framework IOKit" "-framework CoreVideo")
+        "-framework Cocoa" "-framework IOKit" "-framework CoreVideo"
+        "-framework CoreFoundation")
 endif()

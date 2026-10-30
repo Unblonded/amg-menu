@@ -29,6 +29,16 @@ public:
     // Enumerate likely serial devices (tty.* / cu.* on macOS, ttyUSB*/ttyACM* on Linux).
     static std::vector<std::string> list();
 
+    // Outgoing serial ports with their USB vendor/product ids when the OS knows
+    // them (-1 otherwise, e.g. Bluetooth). Read from the OS only: nothing is
+    // opened or sent.
+    struct PortInfo {
+        std::string path;
+        int         vid = -1;
+        int         pid = -1;
+    };
+    static std::vector<PortInfo> listDetailed();
+
     const std::string& device() const { return device_; }
 
 private:

@@ -1,6 +1,7 @@
 #pragma once
 #include "transport/Elm327.h"
 #include "transport/OpenPort.h"
+#include "transport/AdapterDetect.h"
 #include "uds/UdsClient.h"
 #include "uds/SeedKeyProvider.h"
 #include "cbf/CbfFile.h"
@@ -45,6 +46,8 @@ private:
     void startBackup();
     void startProbe();
     void startDisconnect();
+    void startDetect();
+    void applyDetect();   // UI thread: copy the worker's detection into the settings
     bool requireChecklist() const;
     bool unlockBoth(); // helper run inside worker
 
@@ -62,6 +65,13 @@ private:
     UdsClient                      uds_;
     ITransport*                    active_ = nullptr;
     std::unique_ptr<CallbackSeedKeyProvider> provider_;
+
+    // ---- adapter auto-detect (worker fills pendingDetect_, UI applies it) ----
+    std::mutex                     detectMtx_;
+    adapter_detect::Result         pendingDetect_;
+    std::atomic<bool>              detectReady_{false};
+    adapter_detect::Result         detected_;     // UI thread only
+    bool                           detectRan_ = false;
 
     // ---- settings ----
     std::vector<std::string>       devices_;
