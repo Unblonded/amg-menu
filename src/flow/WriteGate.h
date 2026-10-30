@@ -83,11 +83,18 @@ inline std::string swTagOf(const std::string& fileName) {
     return {};
 }
 
+// This app's own 9-byte backup, taken from a cluster with this SW? Its bytes are
+// that cluster's own, so they may go back even if they aren't in the preset table.
+inline bool isOwnBackup(const std::string& fileName, const std::string& sw) {
+    return fileName.rfind("ic204_0x1D0_", 0) == 0 && !sw.empty() && swTagOf(fileName) == sw;
+}
+
 // Why a saved file can't be restored to this cluster; "" if it can.
 inline std::string restoreFileProblem(const std::array<uint8_t, 9>& bytes,
                                       const std::string& fileName, const std::string& sw) {
-    if (!variants::isRecognized(bytes))
-        return "The file's bytes are not cleared or a known preset, so they can't be written.";
+    if (!variants::isRecognized(bytes) && !isOwnBackup(fileName, sw))
+        return "The file's bytes are not cleared or a known preset, and it isn't this cluster's "
+               "own backup, so they can't be written.";
     std::string tag = swTagOf(fileName);
     if (!tag.empty() && tag != sw)
         return "This file was saved from SW " + tag + ", but this cluster is SW " + sw + ".";

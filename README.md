@@ -91,6 +91,8 @@ before anything is sent:
   `ic204_write_journal.log` before anything is sent.
 - Battery and Cancel are checked one last time, then the write goes out **once**.
   It is never re-sent automatically.
+- Once the write has gone out, nothing stops the app seeing it through: no battery
+  check or Cancel can interrupt the read-back or putting the old bytes back.
 - The bytes are always read back, whatever the reply said. A lost reply doesn't
   mean nothing changed, and an acknowledgement doesn't mean it worked. Unless the
   cluster flatly refused, the old bytes are watched for a few seconds more, in
@@ -117,10 +119,25 @@ before anything is sent:
 | RESTORE FAILED | Wrong bytes, and they couldn't be put back | Don't power-cycle. Use the old bytes file |
 | Bytes around it changed | `0x1D0` is right but nearby bytes differ | Compare with your full backup before driving |
 
+**ORIGINAL.** The first time the app sees a SW number, it saves the bytes at
+`0x1D0` to `ic204_0x1D0_original_<sw>.bin`, and from then on **ORIGINAL** appears
+at the top of the target list, once a backup, probe, identify or rehearsal has run
+on this connection. The file is never replaced. If older 9-byte
+backups for that SW exist, the oldest is used, so changes made before this feature
+don't count as the original. It's kept per SW number because the app can't read
+the car's identity, so another car with the same SW would share the file: check
+the bytes shown before writing. Writing it counts as a restore.
+
+A preset write can't go out without it: the file is checked as the last step before
+anything is sent, and if it can't be saved the write is refused. A restore only
+warns, so a damaged file can't block recovery. It always lives in the app's default
+backups folder, so choosing another backup folder can't create a new "original".
+
 **Restore.** *Restore 0x1D0 from file...* loads a saved 9-byte `.bin` and writes
 it through the same path. So recovery isn't held up, it doesn't need a rehearsal
-or a full backup, just the 9 bytes backed up on this connection. The file must be exactly 9 bytes, must hold `FF` or a
-known preset, and can't come from a different SW (read from its name). If the
+or a full backup, just the 9 bytes backed up on this connection. The file must be exactly 9 bytes and can't come from a different SW (read from
+its name). It must hold `FF` or a known preset, unless it's this app's own backup
+of this cluster, so you can always get back to bytes it started with. If the
 cluster currently holds unrecognized bytes, a restore can still replace them: that
 is what it's for. You must type `OVERWRITE` instead, and those bytes are saved first.
 
@@ -244,16 +261,16 @@ git push origin v0.1.0
 Running the **Release** workflow by hand from the Actions tab does the build and
 tests only, and publishes nothing.
 
-On macOS, download the `.app.zip`. Safari unzips it for you, leaving `amg-menu.app`
-to drag into Applications. The app isn't signed with an Apple developer ID, so
-macOS blocks the first launch. Clear the download flag once:
+Releases hold plain programs, which aren't marked as runnable after downloading,
+so run `chmod +x` on them first. The macOS one isn't signed with an Apple developer
+ID, so clear its download flag too:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/amg-menu.app
+xattr -d com.apple.quarantine amg-menu-v0.1.4-macos-universal
 ```
 
-The plain programs aren't marked as runnable after downloading, so run `chmod +x`
-on them first. On macOS they need the `xattr` step as well.
+GitHub can't host a `.app` because it's a folder. To get one, build it from source
+as above: `build/amg-menu.app` can be dragged into Applications.
 
 ## Layout
 

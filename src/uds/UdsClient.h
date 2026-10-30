@@ -1,6 +1,7 @@
 #pragma once
 #include "transport/ITransport.h"
 #include "uds/SeedKeyProvider.h"
+#include <array>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -49,6 +50,10 @@ public:
     // the transport refuses any other address/length even with writes enabled.
     // Expects positive response 0x7D.
     Response writeMemoryByAddress(uint32_t address, const std::vector<uint8_t>& data);
+    // See ITransport::allowExactValueOnce.
+    void     allowExactValueOnce(const std::array<uint8_t, 9>& value) {
+        if (t_) t_->allowExactValueOnce(value);
+    }
     // ECUReset, hard (11 01). The transport refuses it unless a write has gone
     // out since writing was enabled. Never retried. A cluster may restart without
     // answering, so "no response" here doesn't mean it didn't happen.

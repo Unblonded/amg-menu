@@ -25,6 +25,13 @@ public:
         writesEnabled_ = on;
         writesLeft_    = on ? kWriteBudget : 0;
         resetArmed_    = false;
+        exactValue_.reset();
+    }
+    // Lets one specific value through the next write, for putting a cluster's own
+    // original bytes back when they aren't in the preset table. Without this the
+    // guard against unknown values would block the repair of a failed write.
+    void allowExactValueOnce(const std::array<uint8_t, 9>& value) {
+        if (writesEnabled_) exactValue_ = value;
     }
     // The one reset this tool can send: a hard reset (11 01), once, armed only
     // after a write has really gone out while writing is enabled.
@@ -93,13 +100,18 @@ public:
     // One write, plus two attempts at putting the old bytes back. Nothing in the
     // app needs more, so a bug can't loop on the EEPROM.
     static constexpr int      kWriteBudget     = 3;
-    static bool isAllowedCodingWrite(const std::vector<uint8_t>& pdu) {
+    static bool isCodingWriteShape(const std::vector<uint8_t>& pdu) {
         if (pdu.size() != 7 + (size_t)kCodingWriteLen) return false;
         if (pdu[0] != 0x3D || pdu[1] != 0x14) return false;
-        if (beAddr(pdu) != kCodingWriteAddr || pdu[6] != (uint8_t)kCodingWriteLen) return false;
+        return beAddr(pdu) == kCodingWriteAddr && pdu[6] == (uint8_t)kCodingWriteLen;
+    }
+    static std::array<uint8_t, 9> codingValue(const std::vector<uint8_t>& pdu) {
         std::array<uint8_t, 9> value{};
         std::copy(pdu.begin() + 7, pdu.end(), value.begin());
-        return variants::isRecognized(value);
+        return value;
+    }
+    static bool isAllowedCodingWrite(const std::vector<uint8_t>& pdu) {
+        return isCodingWriteShape(pdu) && variants::isRecognized(codingValue(pdu));
     }
 
     // Single gate every transport calls right before putting a PDU on the bus.
@@ -115,8 +127,11 @@ public:
             return ok;
         }
         if (!writesEnabled_ || writesLeft_ <= 0 || !targetsCluster() || !supportsWrite() ||
-            !isAllowedCodingWrite(pdu))
+            !isCodingWriteShape(pdu))
             return false;
+        bool exact = exactValue_ && *exactValue_ == codingValue(pdu);
+        exactValue_.reset();
+        if (!exact && !isAllowedCodingWrite(pdu)) return false;
         --writesLeft_;
         return true;
     }
@@ -125,6 +140,7 @@ protected:
     bool writesEnabled_ = false;
     int  writesLeft_    = 0;
     bool resetArmed_    = false;
+    std::optional<std::array<uint8_t, 9>> exactValue_;
 
 private:
     static uint32_t beAddr(const std::vector<uint8_t>& pdu) {

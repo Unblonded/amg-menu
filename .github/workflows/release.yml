@@ -52,9 +52,6 @@ jobs:
           mkdir -p dist
           name="amg-menu-$GITHUB_REF_NAME-$TARGET"
           if [ "$RUNNER_OS" = "macOS" ]; then
-            # A .app is a folder, so it can only be hosted as a zip.
-            codesign --force --deep --sign - build/amg-menu.app
-            ditto -c -k --keepParent build/amg-menu.app "dist/$name.app.zip"
             cp build/amg-menu.app/Contents/MacOS/amg-menu "dist/$name"
           else
             cp build/amg-menu "dist/$name"

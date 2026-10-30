@@ -29,7 +29,7 @@ public:
     explicit CodingAnalyzer(Ic204Backup& io) : io_(io) {}
 
     // Probe current coding and compute the diff toward target preset `targetLabel`.
-    Result probe(const std::string& targetLabel);
+    Result probe(const std::string& targetLabel, const std::array<uint8_t, 9>& target);
 
     // Format a one-line human summary of what a (future) write would change.
     static std::string summarize(const Result& r);

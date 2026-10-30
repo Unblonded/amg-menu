@@ -63,6 +63,11 @@ private:
     void startDisconnect();
     void startDetect();
     void applyDetect();   // UI thread: copy the worker's detection into the settings
+    // Worker: record this cluster's original bytes the first time, and offer them.
+    void rememberOriginal(Ic204Backup& io, const std::string& sw);
+    // The selected target: a preset, or the saved original (UI thread).
+    std::string                targetLabel() const;
+    std::array<uint8_t, 9>     targetBytes() const;
     bool requireChecklist() const;
     // Forget everything learned about the cluster: a new connection may be a
     // different one. UI thread, worker idle.
@@ -124,7 +129,14 @@ private:
     bool                           fullBackup_ = false;         // this connection
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
+    bool                           targetOriginal_ = false; // ORIGINAL chosen instead
+    std::optional<std::array<uint8_t, 9>> original_;     // UI thread
+    std::mutex                     originalMtx_;
+    std::optional<std::array<uint8_t, 9>> pendingOriginal_; // worker -> UI, in draw()
+    std::atomic<bool>              originalReady_{false};
     char                           backupDir_[512];
+    // Fixed, unlike backupDir_: a new backup folder mustn't mean a new "original".
+    std::string                    originalDir_;
 
     // ---- write (AMG coding) ----
     bool                           writeArmed_ = false;      // operator toggled writing on
@@ -146,6 +158,7 @@ private:
     std::string                    writeTargetLabel_;
     bool                           writeIsRestore_ = false;
     bool                           writeFileUntagged_ = false; // restore file names no SW
+    bool                           writeIsOriginal_ = false;   // the saved original bytes
     Ic204Coding::Result            lastWrite_;
     bool                           haveWriteResult_ = false;
     std::unique_ptr<ISeedKeyProvider> unlockProvider_;       // built per write

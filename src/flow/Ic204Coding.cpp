@@ -1,5 +1,6 @@
 #include "flow/Ic204Coding.h"
 #include "flow/ClusterVariants.h"
+#include "flow/OriginalBytes.h"
 #include "util/Log.h"
 #include "util/Hex.h"
 #include "util/SafeFile.h"
@@ -52,12 +53,16 @@ std::optional<std::array<uint8_t, 9>> Ic204Coding::readStable(int attempts, int 
     return std::nullopt;
 }
 
-std::optional<std::vector<uint8_t>> Ic204Coding::readNeighbours() {
-    auto sig  = io_.readBytes(Ic204Backup::kSigOffset, 16);
-    auto tail = io_.readBytes(Ic204Backup::kCodingOff + 9, 7);
-    if (sig.size() != 16 || tail.size() != 7) return std::nullopt;
-    sig.insert(sig.end(), tail.begin(), tail.end());
-    return sig;
+std::optional<std::vector<uint8_t>> Ic204Coding::readNeighbours(int attempts, int delayMs) {
+    for (int i = 0; i < attempts; ++i) {
+        if (i) sleepMs(delayMs);
+        auto sig  = io_.readBytes(Ic204Backup::kSigOffset, 16);
+        auto tail = io_.readBytes(Ic204Backup::kCodingOff + 9, 7);
+        if (sig.size() != 16 || tail.size() != 7) continue;
+        sig.insert(sig.end(), tail.begin(), tail.end());
+        return sig;
+    }
+    return std::nullopt;
 }
 
 std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
@@ -122,7 +127,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
     using S = Result::Status;
     Result r;
 
-    if (!variants::isRecognized(req.target))
+    if (!variants::isRecognized(req.target) && !req.restoreExact)
         return finish(r, S::AbortedBadTarget,
                       "Target " + hex9(req.target) + " is not cleared or a known preset - "
                       "refusing to write.", req);
@@ -155,10 +160,19 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
         return finish(r, S::NothingToDo, "0x1D0 already equals the target - nothing written.", req);
     }
 
-    auto nearBefore = readNeighbours();
+    auto nearBefore = readNeighbours(kPreWriteReads, req.settleMs);
     if (!nearBefore)
         return finish(r, S::AbortedReadCurrent,
                       "Could not read the bytes around 0x1D0 - refusing to write.", req);
+
+    // The way back comes first: no original on disk, no write.
+    const std::string& originalDir = req.originalDir.empty() ? req.dir : req.originalDir;
+    if (req.swTag.empty() || !original::ensure(originalDir, req.swTag, r.before)) {
+        if (!req.allowUnrecognizedCurrent)
+            return finish(r, S::AbortedOldBackupFailed,
+                          "Could not save this cluster's original bytes - refusing to write.", req);
+        Log::instance().warn("  Could not check the original bytes file; carrying on with the restore.");
+    }
 
     // Save the old bytes BEFORE touching anything.
     r.oldBytesPath = saveOldBytes(r.before, req.dir, req.swTag);
@@ -185,6 +199,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
 
     std::vector<uint8_t> tgt(req.target.begin(), req.target.end());
     Log::instance().info("  writing 0x1D0 <- " + hex9(req.target));
+    if (req.restoreExact) uds_.allowExactValueOnce(req.target);
     auto w = uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, tgt);
     std::string why = w.note.empty() ? std::string("no 7D") : w.note;
 
@@ -207,7 +222,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
     r.after = *after;
 
     if (r.after == req.target) {
-        auto nearAfter = readNeighbours();
+        auto nearAfter = readNeighbours(kPostWriteReads, req.settleMs);
         if (!nearAfter || *nearAfter != *nearBefore)
             return finish(r, S::NeighboursChanged,
                           "0x1D0 verified, but the bytes around it " +
@@ -227,6 +242,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
                           ") - restoring the old bytes.");
     std::vector<uint8_t> old(r.before.begin(), r.before.end());
     for (int i = 0; i < kRestoreTries; ++i) {
+        uds_.allowExactValueOnce(r.before);   // the cluster's own bytes, whatever they are
         uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, old);
         sleepMs(req.settleMs);
         auto check = readStable(kPostWriteReads, req.settleMs);

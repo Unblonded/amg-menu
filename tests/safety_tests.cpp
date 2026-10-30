@@ -4,6 +4,7 @@
 #include "flow/ClusterVariants.h"
 #include "flow/Ic204Backup.h"
 #include "flow/Ic204Coding.h"
+#include "flow/OriginalBytes.h"
 #include "flow/WriteGate.h"
 #include "transport/Elm327.h"
 #include "transport/OpenPort.h"
@@ -44,6 +45,7 @@ static const Bytes9 kOff     = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 static const Bytes9 kMono    = {0x60,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 static const Bytes9 k3Pot    = {0x40,0xE3,0x0A,0x64,0x78,0x40,0xA0,0xE0,0x00};
 static const Bytes9 kGarbage = {0xDE,0xAD,0xBE,0xEF,0x00,0x11,0x22,0x33,0x44};
+static const Bytes9 kFactory = {0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xF0,0x01};  // not in the table
 
 static std::vector<uint8_t> pdu(const char* hex) { return hexu::fromHex(hex); }
 static std::vector<uint8_t> writePdu(const Bytes9& v, uint32_t addr = ITransport::kCodingWriteAddr) {
@@ -78,6 +80,7 @@ public:
     std::vector<uint8_t> mem;
     std::vector<std::vector<uint8_t>> wire;      // everything that passed the gate
     int writes = 0, transientReadFails = 0, lateReads = 0, resets = 0, bootReads = 0, resetsAsked = 0;
+    int nearFailsAfterWrite = 0, nearFailsLeft = 0;
     bool refuseReset = false, silentReset = false, loseOnReset = false;
     bool clobberNeighbour = false, flappingReads = false, cluster = true;
 
@@ -126,6 +129,7 @@ private:
         if (lateLeft_ > 0 && --lateLeft_ == 0) set(late_);
         if (transientReadFails > 0) { --transientReadFails; return {0x7F, 0x23, 0x22}; }
         uint32_t off = (((uint32_t)p[4] << 8) | p[5]);
+        if (off == 0x1D9 && nearFailsLeft > 0) { --nearFailsLeft; return {0x7F, 0x23, 0x22}; }
         std::vector<uint8_t> out = {0x63};
         out.insert(out.end(), mem.begin() + off, mem.begin() + off + p[6]);
         if (flappingReads && off == 0x1D0) out[1] ^= (uint8_t)(flip_++ & 1);
@@ -133,6 +137,7 @@ private:
     }
     std::vector<uint8_t> applyWrite(const std::vector<uint8_t>& p) {
         ++writes;
+        nearFailsLeft = nearFailsAfterWrite;
         Bytes9 v{};
         std::copy(p.begin() + 7, p.end(), v.begin());
         switch (write) {
@@ -286,14 +291,14 @@ static void testWriteRefusals() {
       CHECK(r.write(k3Pot).status == S::AbortedReadCurrent); CHECK(r.wireWrites() == 0); }
     { Rig r;                                               // changed since the operator confirmed
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0;
       CHECK(r.coder.writeCoding(q).status == S::AbortedChanged);
       CHECK(r.wireWrites() == 0); }
     { Rig r; r.dir = r.dir + "/no/such/folder";            // can't save old bytes -> no write
       CHECK(r.write(k3Pot).status == S::AbortedOldBackupFailed); CHECK(r.wireWrites() == 0); }
     { Rig r;                                               // last-moment voltage/cancel check
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = r.dir; q.settleMs = 0;
+      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0;
       q.interlock = [] { return std::string("battery at 11.40 V"); };
       auto res = r.coder.writeCoding(q);
       CHECK(res.status == S::AbortedInterlock); CHECK(r.wireWrites() == 0);
@@ -301,7 +306,7 @@ static void testWriteRefusals() {
     { FakeCluster off; UdsClient u; u.setTransport(&off);  // caller forgot to enable writes
       Ic204Backup io(u); Ic204Coding c(u, io);
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = freshDir(); q.settleMs = 0;
+      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = freshDir(); q.swTag = "2049022903"; q.settleMs = 0;
       auto res = c.writeCoding(q);
       CHECK(!res.ok()); CHECK(off.coding() == kOff); CHECK(off.writes == 0); }
 }
@@ -349,7 +354,7 @@ static void testWriteFailureModes() {
       UdsClient u; u.setTransport(&busy); busy.setWritesEnabled(true);
       Ic204Backup io(u); Ic204Coding c(u, io);
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = freshDir(); q.settleMs = 0;
+      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = freshDir(); q.swTag = "2049022903"; q.settleMs = 0;
       CHECK(c.writeCoding(q).status == Ic204Coding::Result::Status::Ok); }
     // Old bytes right after a write with no answer aren't proof it failed.
     { Rig r; r.fake.write = FakeCluster::Write::LateApplied; r.fake.lateReads = 9;
@@ -376,6 +381,157 @@ static writegate::State goodState() {
         s.currentRecognized = s.addressesCluster = s.adapterCanWrite = s.rehearsed = s.armed = true;
     s.volts = 13.2f;
     return s;
+}
+
+static void testOriginalBytes() {
+    const std::string sw = "2049022903";
+    {   // First sight records the current bytes, and they never change after.
+        std::string dir = freshDir();
+        CHECK(!original::readFile(original::pathFor(dir, sw)));
+        CHECK(original::ensure(dir, sw, kFactory) == kFactory);
+        CHECK(original::ensure(dir, sw, k3Pot) == kFactory);
+        CHECK(original::readFile(original::pathFor(dir, sw)) == kFactory);
+        CHECK(fs::file_size(original::pathFor(dir, sw)) == 9);
+        CHECK(original::ensure(dir, "2049029999", kMono) == kMono);    // per SW
+        CHECK(original::readFile(original::pathFor(dir, sw)) == kFactory);
+    }
+    {   // Already changed before this file existed: the oldest backup wins.
+        std::string dir = freshDir();
+        auto put = [&](const std::string& name, const Bytes9& b) {
+            std::ofstream(dir + "/" + name, std::ios::binary)
+                .write(reinterpret_cast<const char*>(b.data()), 9);
+        };
+        put("ic204_0x1D0_before_" + sw + "_20261030_090000.bin", k3Pot);
+        put("ic204_0x1D0_before_" + sw + "_20261029_090000.bin", kFactory);
+        put("ic204_0x1D0_saved_" + sw + "_20261030_080000.bin", kMono);
+        put("ic204_0x1D0_before_2049029999_20260101_000000.bin", kGarbage);   // other SW
+        CHECK(original::ensure(dir, sw, kOff) == kFactory);
+    }
+    {   // A damaged file isn't used, and isn't replaced by whatever is there now.
+        std::string dir = freshDir();
+        std::ofstream(original::pathFor(dir, sw)) << "bad";
+        CHECK(!original::ensure(dir, sw, k3Pot).has_value());
+        CHECK(fs::file_size(original::pathFor(dir, sw)) == 3);
+    }
+    {   // Nowhere to save it: says so.
+        CHECK(!original::ensure("/no/such/folder", sw, kMono).has_value());
+    }
+    // Its file passes the restore rules, even when the bytes aren't in the table.
+    CHECK(writegate::isOwnBackup("ic204_0x1D0_original_2049022903.bin", sw));
+    CHECK(writegate::restoreFileProblem(kFactory, "ic204_0x1D0_original_2049022903.bin", sw).empty());
+    // Writing it back works whatever it holds.
+    { Rig r(k3Pot);
+      Ic204Coding::Request q;
+      q.target = kFactory; q.expectedCurrent = k3Pot; q.dir = r.dir; q.swTag = "2049022903";
+      q.settleMs = 0; q.restartWaitMs = 0; q.restoreExact = true; q.allowUnrecognizedCurrent = true;
+      CHECK(r.coder.writeCoding(q).status == S::Ok);
+      CHECK(r.fake.coding() == kFactory); }
+}
+
+static void testOriginalBeforeWrite() {
+    const std::string sw = "2049022903";
+    // The original is on disk before the write goes out, and stays put afterwards.
+    { Rig r(kMono);
+      CHECK(r.write(k3Pot).status == S::Ok);
+      CHECK(original::readFile(original::pathFor(r.dir, sw)) == kMono);
+      CHECK(r.write(kOff).status == S::Ok);
+      CHECK(original::readFile(original::pathFor(r.dir, sw)) == kMono); }
+    { // It goes to its own folder when one is given, whatever the backup folder is.
+      Rig r(kMono);
+      std::string keep = freshDir();
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.originalDir = keep;
+      q.swTag = sw; q.settleMs = 0; q.restartWaitMs = 0;
+      CHECK(r.coder.writeCoding(q).status == S::Ok);
+      CHECK(original::readFile(original::pathFor(keep, sw)) == kMono);
+      CHECK(!original::readFile(original::pathFor(r.dir, sw))); }
+    // No original, no write.
+    { Rig r(kMono);
+      std::ofstream(original::pathFor(r.dir, sw)) << "bad";
+      CHECK(r.write(k3Pot).status == S::AbortedOldBackupFailed);
+      CHECK(r.wireWrites() == 0); CHECK(r.fake.coding() == kMono); }
+    { Rig r(kMono);                                   // nothing to file it under
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0;
+      CHECK(r.coder.writeCoding(q).status == S::AbortedOldBackupFailed);
+      CHECK(r.wireWrites() == 0); }
+    // But a damaged file never blocks getting back.
+    { Rig r(kGarbage);
+      std::ofstream(original::pathFor(r.dir, sw)) << "bad";
+      CHECK(r.write(kMono, true).status == S::Ok);
+      CHECK(r.fake.coding() == kMono); }
+    // A rehearsal records it too, so it's there before arming.
+    { Rig r(kMono);
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = sw;
+      q.settleMs = 0; q.dryRun = true;
+      CHECK(r.coder.writeCoding(q).status == S::Rehearsed);
+      CHECK(original::readFile(original::pathFor(r.dir, sw)) == kMono); }
+}
+
+static void testNotTooStrict() {
+    // A failed restore over unknown factory bytes can still put them back.
+    { Rig r(kFactory); r.fake.write = FakeCluster::Write::TornOnce;
+      auto res = r.write(kMono, true);
+      CHECK(res.status == S::VerifyFailedRestored);
+      CHECK(r.fake.coding() == kFactory); }
+    // Those bytes can be restored later from the backup.
+    { Rig r(kMono);
+      Ic204Coding::Request q;
+      q.target = kFactory; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = "2049022903";
+      q.settleMs = 0; q.restartWaitMs = 0; q.restoreExact = true;
+      CHECK(r.coder.writeCoding(q).status == S::Ok);
+      CHECK(r.fake.coding() == kFactory); }
+    { Rig r(kMono); CHECK(r.write(kFactory).status == S::AbortedBadTarget); }
+
+    // At the wire the exception is that one value, once, and nothing else.
+    FakeCluster t;
+    t.allowExactValueOnce(kFactory);
+    t.setWritesEnabled(true);
+    CHECK(!t.gate(writePdu(kFactory)));               // needs writes on when granted
+    t.allowExactValueOnce(kFactory);
+    CHECK(!t.gate(writePdu(kGarbage)));               // a different value, and that spends it
+    CHECK(!t.gate(writePdu(kFactory)));
+    t.allowExactValueOnce(kFactory);
+    CHECK(!t.gate(writePdu(kFactory, 0x100001C0)));   // never changes the address
+    t.allowExactValueOnce(kFactory);
+    CHECK(t.gate(writePdu(kFactory)));
+    CHECK(!t.gate(writePdu(kFactory)));
+    t.allowExactValueOnce(kFactory);
+    t.setWritesEnabled(false);
+    t.setWritesEnabled(true);
+    CHECK(!t.gate(writePdu(kFactory)));               // doesn't survive a disarm
+
+    using writegate::restoreFileProblem;
+    const char* own = "ic204_0x1D0_before_2049022903_20261030_081500.bin";
+    CHECK(restoreFileProblem(kFactory, own, "2049022903").empty());
+    CHECK(!restoreFileProblem(kFactory, own, "2049029999").empty());
+    CHECK(!restoreFileProblem(kFactory, "2049022903.bin", "2049022903").empty());
+    CHECK(!restoreFileProblem(kFactory, "ic204_0x1D0_before_dump_20261030.bin", "2049022903").empty());
+
+    // A missed reply while checking the neighbours isn't damage.
+    { Rig r; r.fake.nearFailsAfterWrite = 3;
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::Ok); CHECK(r.fake.resets == 1); }
+    { Rig r; r.fake.nearFailsAfterWrite = 1000;       // permanent: still reported
+      CHECK(r.write(k3Pot).status == S::NeighboursChanged); CHECK(r.fake.resets == 0); }
+
+    // Only a real hang-up closes the link.
+    CHECK(!SerialPort::linkGone(POLLIN, 0));          // an empty read is normal
+    CHECK(!SerialPort::linkGone(POLLIN, 12));
+    CHECK(!SerialPort::linkGone(POLLIN | POLLHUP, 12));
+    CHECK(SerialPort::linkGone(POLLHUP, 0));
+    CHECK(SerialPort::linkGone(POLLERR, 0));
+    CHECK(SerialPort::linkGone(POLLNVAL, 0));
+    CHECK(SerialPort::linkGone(POLLIN, -1));
+
+    // The battery check runs before the write and never gets in the repair's way.
+    { Rig r(kMono); r.fake.write = FakeCluster::Write::TornOnce; int calls = 0;
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0;
+      q.interlock = [&calls] { return ++calls == 1 ? std::string() : std::string("battery low"); };
+      CHECK(r.coder.writeCoding(q).status == S::VerifyFailedRestored);
+      CHECK(calls == 1); CHECK(r.fake.coding() == kMono); }
 }
 
 static int wireResets(const FakeCluster& f) {
@@ -420,7 +576,7 @@ static void testRestart() {
     // Battery or cancel at the last moment: no restart.
     { Rig r; int calls = 0;
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = r.dir; q.settleMs = 0; q.restartWaitMs = 0;
+      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0; q.restartWaitMs = 0;
       q.interlock = [&calls] { return ++calls == 1 ? std::string() : std::string("cancelled."); };
       auto res = r.coder.writeCoding(q);
       CHECK(res.status == S::Ok); CHECK(wireResets(r.fake) == 0);
@@ -437,7 +593,7 @@ static void testRestart() {
     { Rig r(k3Pot); r.write(k3Pot); CHECK(wireResets(r.fake) == 0); }      // nothing to apply
     { Rig r(kMono);                                                        // rehearsal
       Ic204Coding::Request q;
-      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0; q.dryRun = true;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0; q.dryRun = true;
       r.coder.writeCoding(q);
       CHECK(r.fake.resetsAsked == 0); }
 
@@ -475,7 +631,7 @@ static void testRestart() {
 static void testRehearsal() {
     Rig r(kMono);
     Ic204Coding::Request q;
-    q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0; q.dryRun = true;
+    q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.swTag = "2049022903"; q.settleMs = 0; q.dryRun = true;
     auto res = r.coder.writeCoding(q);
     CHECK(res.status == S::Rehearsed); CHECK(res.ok());
     CHECK(r.wireWrites() == 0); CHECK(r.fake.coding() == kMono);
@@ -484,10 +640,10 @@ static void testRehearsal() {
 
     // It stops for everything a real write would stop for.
     Rig bad(kGarbage);
-    q.expectedCurrent = kGarbage; q.dir = bad.dir;
+    q.expectedCurrent = kGarbage; q.dir = bad.dir; q.swTag = "2049022903";
     CHECK(bad.coder.writeCoding(q).status == S::AbortedUnrecognized);
     Rig volts(kMono);
-    q.expectedCurrent = kMono; q.dir = volts.dir;
+    q.expectedCurrent = kMono; q.dir = volts.dir; q.swTag = "2049022903";
     q.interlock = [] { return std::string("low"); };
     CHECK(volts.coder.writeCoding(q).status == S::AbortedInterlock);
 }
@@ -1060,6 +1216,9 @@ int main() {
         {"write: happy path",     testWriteHappyPath},
         {"write: refusals",       testWriteRefusals},
         {"write: failure modes",  testWriteFailureModes},
+        {"original bytes",        testOriginalBytes},
+        {"original before write", testOriginalBeforeWrite},
+        {"guards not too strict", testNotTooStrict},
         {"restart after write",   testRestart},
         {"rehearsal",             testRehearsal},
         {"write preconditions",   testWriteGate},

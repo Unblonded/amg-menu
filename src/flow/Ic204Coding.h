@@ -13,13 +13,16 @@
 // cautious, matching how the Android app does it and going further:
 //
 //   1. refuse a target that is neither cleared (all FF) nor a known preset,
+//      unless it is the cluster's own saved bytes being restored,
 //   2. verify the 0x1C0 signature (confirm we're on IC204),
 //   3. read the current 9 bytes twice, and refuse unless both reads agree with
 //      what the operator was shown when they confirmed,
 //   4. refuse if they are neither cleared nor a known preset (never overwrite
 //      data we don't understand), except an explicit restore,
 //   5. snapshot the neighbouring bytes,
-//   6. save the current bytes to a file, and journal the intent, BEFORE writing,
+//   6. make sure this cluster's original bytes are on disk, or refuse (a restore
+//      only warns: a damaged file must not block recovery), then save the current
+//      bytes to a file, and journal the intent, BEFORE writing,
 //   7. run the caller's last-moment interlock (voltage, cancel),
 //   8. write the target, once,
 //   9. read back whatever the write's reply said: no answer or a rejection does
@@ -50,7 +53,10 @@ public:
         std::array<uint8_t, 9> target{};
         std::array<uint8_t, 9> expectedCurrent{};  // the bytes the operator confirmed over
         bool        allowUnrecognizedCurrent = false; // restore only: lets a bad state be fixed
+        bool        restoreExact = false;          // restore of this cluster's own saved bytes,
+                                                   // which may not be in the preset table
         std::string dir;                           // pre-write file + journal go here
+        std::string originalDir;                   // original bytes file; empty = dir
         std::string swTag;                         // tags the file name
         // Called immediately before the write. Non-empty = the reason to stop.
         std::function<std::string()> interlock;
@@ -111,8 +117,9 @@ private:
     static constexpr int kPostResetReads = 8;    // each can wait out a timeout while it boots
     static constexpr int kRestoreTries   = 2;    // matches ITransport::kWriteBudget - 1
 
-    // The bytes around the window: 0x1C0-0x1CF and 0x1D9-0x1DF.
-    std::optional<std::vector<uint8_t>> readNeighbours();
+    // The bytes around the window: 0x1C0-0x1CF and 0x1D9-0x1DF. Retried, because a
+    // busy cluster missing one reply must not look like damage.
+    std::optional<std::vector<uint8_t>> readNeighbours(int attempts, int delayMs);
     Result finish(Result r, Result::Status status, const std::string& message, const Request& req);
     // The last step of a fully verified write. Failing to restart isn't a failed
     // write, so only bytes that change across the restart make this not Ok.

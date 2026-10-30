@@ -29,6 +29,10 @@ public:
     // Blocks up to timeoutMs for the first byte. An unplugged adapter closes the port.
     int read(std::vector<uint8_t>& out, int timeoutMs);
 
+    // Is the device gone? Only a real hang-up or error counts: an empty read on its
+    // own is normal, and closing on one could cut the link mid-verify.
+    static bool linkGone(short revents, long readResult);
+
     // Enumerate likely serial devices (tty.* / cu.* on macOS, ttyUSB*/ttyACM* on Linux).
     static std::vector<std::string> list();
 

@@ -12,6 +12,7 @@ void SerialPort::close() {}
 int SerialPort::write(const std::string&) { return -1; }
 int SerialPort::write(const uint8_t*, size_t) { return -1; }
 int SerialPort::read(std::vector<uint8_t>&, int) { return -1; }
+bool SerialPort::linkGone(short, long) { return false; }
 std::vector<std::string> SerialPort::list() { return {}; }
 std::vector<SerialPort::PortInfo> SerialPort::listDetailed() { return {}; }
 
@@ -137,13 +138,19 @@ int SerialPort::read(std::vector<uint8_t>& out, int timeoutMs) {
     uint8_t buf[512];
     ssize_t r = (pfd.revents & POLLIN) ? ::read(fd_, buf, sizeof(buf)) : 0;
     if (r < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-    if (r <= 0) {                             // hung up: unplugged or out of range
+    if (linkGone(pfd.revents, r)) {           // hung up: unplugged or out of range
         Log::instance().error("Serial: adapter disappeared - link closed.");
         close();
         return -1;
     }
+    if (r <= 0) return 0;
     out.insert(out.end(), buf, buf + r);
     return static_cast<int>(r);
+}
+
+bool SerialPort::linkGone(short revents, long readResult) {
+    if (readResult > 0) return false;         // data first, even if it then hung up
+    return readResult < 0 || (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 std::vector<std::string> SerialPort::list() {

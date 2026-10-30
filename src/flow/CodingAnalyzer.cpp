@@ -3,7 +3,8 @@
 #include "util/Hex.h"
 #include <cstdio>
 
-CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel) {
+CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel,
+                                             const std::array<uint8_t, 9>& target) {
     Result r;
     auto data = io_.readBytes(Ic204Backup::kCodingOff, 9);
     if (data.size() < 9) {
@@ -31,17 +32,12 @@ CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel) {
     Log::instance().info("  Current state: " + r.stateLabel);
 
     // Compute diff toward target.
-    const auto* tgt = variants::byLabel(targetLabel);
-    if (!tgt) {
-        Log::instance().warn("  Target preset '" + targetLabel + "' not found; diff skipped.");
-        return r;
-    }
-    r.targetLabel = tgt->label;
-    r.target      = tgt->bytes;
+    r.targetLabel = targetLabel;
+    r.target      = target;
     for (int i = 0; i < 9; ++i)
         if (r.current[i] != r.target[i]) { r.diffOffsets.push_back(i); r.diffCount++; }
 
-    Log::instance().info("  Target " + tgt->label + ": " +
+    Log::instance().info("  Target " + targetLabel + ": " +
                          hexu::toHex(std::vector<uint8_t>(r.target.begin(), r.target.end())));
     Log::instance().good("  " + summarize(r));
     return r;

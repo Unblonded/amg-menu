@@ -3,6 +3,7 @@
 #include "ui/FileDialog.h"
 #include "flow/ClusterVariants.h"
 #include "flow/Ic204Coding.h"
+#include "flow/OriginalBytes.h"
 #include "uds/UnlockEcuProvider.h"
 #include "util/Log.h"
 #include "util/Hex.h"
@@ -38,6 +39,7 @@ struct Relock {
 App::App() {
     std::string dataDir = exepath::dataDir();
     std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", dataDir.c_str());
+    originalDir_ = dataDir + "/backups";
     std::error_code dirEc;
     fs::create_directories(dataDir, dirEc);   // the lockout file below lives here
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
@@ -159,10 +161,37 @@ bool App::requireChecklist() const {
     return false;
 }
 
+void App::rememberOriginal(Ic204Backup& io, const std::string& sw) {
+    if (sw.empty()) return;
+    const std::string& dir = originalDir_;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    Ic204Coding coder(uds_, io);
+    auto current = coder.readStable(4, 50);
+    if (!current) return;
+    bool isNew = !original::readFile(original::pathFor(dir, sw));
+    auto saved = original::ensure(dir, sw, *current);
+    if (!saved) { Log::instance().warn("Could not save this cluster's original 0x1D0 bytes."); return; }
+    if (isNew) Log::instance().good("Original 0x1D0 bytes saved: " + original::pathFor(dir, sw));
+    std::lock_guard<std::mutex> lk(originalMtx_);
+    pendingOriginal_ = saved;
+    originalReady_.store(true);
+}
+
+std::string App::targetLabel() const {
+    return targetOriginal_ && original_ ? "ORIGINAL" : variants::table()[targetIdx_].label;
+}
+
+std::array<uint8_t, 9> App::targetBytes() const {
+    return targetOriginal_ && original_ ? *original_ : variants::table()[targetIdx_].bytes;
+}
+
 void App::resetConnectionState() {
     vehicleConfirmed_   = false;
     writeArmed_         = false;
     rehearsed_          = false;
+    targetOriginal_     = false;
+    original_.reset();
     linkLost_.store(false);
     identifiedSw_.clear();
     lastBackupPath_.clear();
@@ -183,7 +212,7 @@ writegate::State App::writeState(bool restore) const {
     s.backupCoversCoding = backupCoversCoding_;
     s.fullBackup         = fullBackup_;
     s.rehearsed          = rehearsed_ && rehearsedCurrent_ == coding_.current &&
-                           rehearsedTarget_ == variants::table()[targetIdx_].bytes;
+                           rehearsedTarget_ == targetBytes();
     s.probed             = coding_.read;
     s.currentRecognized  = coding_.read && variants::isRecognized(coding_.current);
     s.addressesCluster   = t && t->targetsCluster();
@@ -318,6 +347,8 @@ void App::startIdentify() {
             Log::instance().warn("Could not identify a 10-digit SW0 from the usual DIDs.");
             return;
         }
+        Ic204Backup io(uds_);
+        rememberOriginal(io, identifiedSw_);
         if (cbf_.loaded())
             Log::instance().info(cbf_.hasIdentifier(identifiedSw_)
                 ? "  Matches an identifier in the loaded CBF."
@@ -372,19 +403,23 @@ void App::startBackupCoding() {
         lastCodingBackupPath_ = path;
         backupCoversCoding_   = true;
         Log::instance().info("Saved 0x1D0 (9 bytes): " + path);
+        rememberOriginal(io, swTag);
     }, "Backup coding (0x1D0, 9 bytes)");
 }
 
 void App::startProbe() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
-    std::string target = variants::table()[targetIdx_].label;
-    runOnWorker([this, target]() {
+    std::string target = targetLabel();
+    auto targetValue   = targetBytes();
+    std::string swTag  = identifiedSw_;
+    runOnWorker([this, target, targetValue, swTag]() {
         Relock relock{uds_};
         Ic204Backup io(uds_);
         if (!openForReads(io)) return;
         CodingAnalyzer an(io);
-        coding_ = an.probe(target);
+        coding_ = an.probe(target, targetValue);
+        rememberOriginal(io, swTag);
     }, "Probe coding (0x1D0)");
 }
 
@@ -402,10 +437,11 @@ void App::startRehearsal() {
     }
 
     Ic204Coding::Request req;
-    req.target          = variants::table()[targetIdx_].bytes;
+    req.target          = targetBytes();
     req.expectedCurrent = coding_.current;
     req.dir             = backupDir_;
     req.swTag           = identifiedSw_;
+    req.originalDir     = originalDir_;
     req.dryRun          = true;
     rehearsed_          = false;
     float minVolts      = writeMinVolts_;
@@ -427,6 +463,7 @@ void App::startRehearsal() {
         Ic204Backup io(uds_);
         Ic204Coding coder(uds_, io);
         try { fs::create_directories(req.dir); } catch (...) {}
+        rememberOriginal(io, req.swTag);
         lastWrite_ = coder.writeCoding(req);      // writes stay off at the wire throughout
         haveWriteResult_ = true;
         if (lastWrite_.status == Ic204Coding::Result::Status::Rehearsed) {
@@ -456,11 +493,14 @@ void App::startWriteCoding() {
     Ic204Coding::Request req;
     req.target                   = writeTarget_;
     req.expectedCurrent          = coding_.current;
+    req.originalDir              = originalDir_;
     req.allowUnrecognizedCurrent = writeIsRestore_;
+    req.restoreExact             = writeIsRestore_ && !variants::isRecognized(writeTarget_);
     req.dir                      = backupDir_;
     req.swTag                    = identifiedSw_;
     std::string label = writeTargetLabel_;
-    std::string probeTarget = variants::table()[targetIdx_].label;
+    std::string probeTarget = targetLabel();
+    auto probeValue = targetBytes();
     Log::instance().info("Write target 0x1D0 = " +
                          hexu::toHex(std::vector<uint8_t>(req.target.begin(), req.target.end())) +
                          (label.empty() ? std::string() : "  (" + label + ")"));
@@ -473,7 +513,7 @@ void App::startWriteCoding() {
     bool autoKey = useAutoKey_;
     std::string exe = unlockExe_, db = unlockDb_;
     float minVolts = writeMinVolts_;
-    runOnWorker([this, req, autoKey, exe, db, probeTarget, minVolts]() mutable {
+    runOnWorker([this, req, autoKey, exe, db, probeTarget, probeValue, minVolts]() mutable {
         struct Done { std::atomic<bool>& f; ~Done() { f.store(false); } } done{writing_};
         ITransport* t = active_.load();
         if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
@@ -481,6 +521,8 @@ void App::startWriteCoding() {
         // A fresh reading: the header's can be 3 s old, and no reading means no car.
         auto voltsFault = [t, minVolts]() -> std::string {
             auto v = t->batteryVoltage();
+            // A missed reply isn't a low battery: ask again before giving up.
+            for (int i = 0; !v && i < 2; ++i) v = t->batteryVoltage();
             if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
             char b[80];
             if (v) std::snprintf(b, sizeof(b), "battery at %.2f V (needs %.1f-%.1f V).", *v,
@@ -530,7 +572,7 @@ void App::startWriteCoding() {
 
         // refresh the on-screen coding view
         CodingAnalyzer an(io);
-        coding_ = an.probe(probeTarget);
+        coding_ = an.probe(probeTarget, probeValue);
     }, "Write AMG coding (0x1D0)");
 }
 
@@ -562,6 +604,7 @@ void App::openRestoreDialog() {
     writeTarget_       = bytes;
     writeTargetLabel_  = "restore from " + name;
     writeIsRestore_    = true;
+    writeIsOriginal_   = false;
     writeFileUntagged_ = writegate::swTagOf(name).empty();
     writeConfirm_[0]   = 0;
     ImGui::OpenPopup("Confirm coding write");
@@ -787,13 +830,17 @@ void App::drawCodingPanel() {
     // Target preset selector.
     const auto& t = variants::table();
     ImGui::SetNextItemWidth(220);
-    if (ImGui::BeginCombo("target preset", t[targetIdx_].label.c_str())) {
+    if (ImGui::BeginCombo("target preset", targetLabel().c_str())) {
+        if (original_ && ImGui::Selectable("ORIGINAL", targetOriginal_)) targetOriginal_ = true;
         for (int i = 0; i < (int)t.size(); ++i)
-            if (ImGui::Selectable(t[i].label.c_str(), i == targetIdx_)) targetIdx_ = i;
+            if (ImGui::Selectable(t[i].label.c_str(), !targetOriginal_ && i == targetIdx_)) {
+                targetIdx_ = i;
+                targetOriginal_ = false;
+            }
         ImGui::EndCombo();
     }
     {
-        const auto& tb = t[targetIdx_].bytes;
+        auto tb = targetBytes();
         std::string hx = hexu::toHex(std::vector<uint8_t>(tb.begin(), tb.end()));
         ImGui::TextColored(theme::kMuted, "target bytes: %s", hx.c_str());
     }
@@ -877,6 +924,7 @@ void App::drawWritePanel() {
         ImGui::TextColored(theme::kWarn, "Below %.1f V the app can't tell a charger is connected.",
                            writegate::kDefaultMinVolts);
     req(ws.rehearsed, "write rehearsed for this preset");
+    req(idle && original_.has_value(), "original bytes saved (rehearsing saves them)");
 
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::Checkbox("Use UnlockECU console for the key", &useAutoKey_);
@@ -901,18 +949,20 @@ void App::drawWritePanel() {
     if (ImGui::Checkbox("Arm writing (one write; lapses after 2 minutes)", &writeArmed_))
         writeArmedAt_ = nowMs();
 
-    const auto& tgt = variants::table()[targetIdx_];
     ws.armed = writeArmed_;
-    bool canWrite = idle && writegate::blocker(ws) == nullptr;
     writegate::State rs = ws;
     rs.restore = true;     // a restore can also fix bytes we don't recognize
     bool canRestore = idle && writegate::blocker(rs) == nullptr;
+    // Going back to the original is a restore: recovery isn't held up.
+    bool canWrite = targetOriginal_ ? canRestore : idle && writegate::blocker(ws) == nullptr;
     ImGui::BeginDisabled(!canWrite);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
-    if (ImGui::Button("Write preset 0x1D0...", ImVec2(200, 30))) {
-        writeTarget_      = tgt.bytes;
-        writeTargetLabel_ = tgt.label;
-        writeIsRestore_   = false;
+    if (ImGui::Button(targetOriginal_ ? "Write original 0x1D0..." : "Write preset 0x1D0...",
+                      ImVec2(200, 30))) {
+        writeTarget_      = targetBytes();
+        writeTargetLabel_ = targetLabel();
+        writeIsRestore_   = targetOriginal_;
+        writeIsOriginal_  = targetOriginal_;
         writeFileUntagged_ = false;
         writeConfirm_[0]  = 0;
         ImGui::OpenPopup("Confirm coding write");
@@ -924,7 +974,7 @@ void App::drawWritePanel() {
     ImGui::BeginDisabled(!canRestore);
     if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
     ImGui::EndDisabled();
-    ImGui::TextColored(theme::kMuted, "preset: %s", tgt.label.c_str());
+    ImGui::TextColored(theme::kMuted, "preset: %s", targetLabel().c_str());
 
     drawWriteConfirmModal();
 
@@ -960,6 +1010,9 @@ void App::drawWriteConfirmModal() {
     if (!writeIsRestore_)
         ImGui::TextColored(theme::kWarn, "The app can't tell which preset suits this car. "
                                          "Be sure this is the right one.");
+    if (writeIsOriginal_)
+        ImGui::TextColored(theme::kWarn, "Saved per SW number: another car with this SW would "
+                                         "share this file. Check the bytes.");
     if (writeFileUntagged_)
         ImGui::TextColored(theme::kWarn, "This file's name has no SW number, so it can't be "
                                          "checked against this cluster.");
@@ -969,14 +1022,15 @@ void App::drawWriteConfirmModal() {
     if (!writeTargetLabel_.empty())
         ImGui::TextColored(theme::kMuted, "            %s", writeTargetLabel_.c_str());
     // Replacing bytes we don't understand gets its own, harder-to-type word.
-    bool overUnknown = !variants::isRecognized(coding_.current);
+    bool overUnknown = !variants::isRecognized(coding_.current) ||
+                       !variants::isRecognized(writeTarget_);
     const char* word = overUnknown ? "OVERWRITE" : "WRITE";
     if (writeMinVolts_ < writegate::kDefaultMinVolts - 0.05f)
         ImGui::TextColored(theme::kWarn, "Minimum battery is set to %.1f V, so a charger isn't "
                                          "proven connected.", writeMinVolts_);
     if (overUnknown)
-        ImGui::TextColored(theme::kError, "The current bytes match no known preset. They will be "
-                                          "saved to a file first.");
+        ImGui::TextColored(theme::kError, "These bytes match no known preset. The current ones "
+                                          "will be saved to a file first.");
     ImGui::TextColored(theme::kMuted, "After a verified write the cluster restarts by itself: "
                                       "gauges may drop out for a moment.");
     ImGui::Dummy(ImVec2(0, 4));
@@ -1095,6 +1149,10 @@ void App::drawKeyModal() {
 
 void App::draw() {
     if (detectReady_.exchange(false)) applyDetect();
+    if (originalReady_.exchange(false)) {
+        std::lock_guard<std::mutex> lk(originalMtx_);
+        original_ = pendingOriginal_;
+    }
     expireConfirmations();
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
