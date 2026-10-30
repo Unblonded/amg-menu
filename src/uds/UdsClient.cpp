@@ -1,12 +1,14 @@
 #include "uds/UdsClient.h"
 #include "util/Log.h"
 #include "util/Hex.h"
+#include <algorithm>
 #include <cstdio>
 #include <chrono>
+#include <fstream>
 
 static long long nowMs() {
     using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 std::string UdsClient::nrcName(uint8_t nrc) {
@@ -30,16 +32,39 @@ UdsClient::Response UdsClient::transact(const std::string& hexPdu, int timeoutMs
     if (!t_) { r.note = "no transport"; return r; }
     auto bytes = t_->request(hexPdu, timeoutMs);     // transports handle 0x78 pending
     if (bytes.empty()) { r.note = "no response"; return r; }
+    // An answer to some other request (a late reply) must not pass for this one.
+    auto req = hexu::fromHex(hexPdu);
+    uint8_t reqSid = req.empty() ? 0 : req[0];
     r.sid = bytes[0];
     if (bytes[0] == 0x7F) {
-        r.ok  = false;
-        r.nrc = bytes.size() > 2 ? bytes[2] : 0;
+        r.ok = false;
+        if (bytes.size() < 3 || bytes[1] != reqSid) { r.note = "stale negative response"; return r; }
+        r.nrc = bytes[2];
         r.note = nrcName(r.nrc);
         return r;
     }
+    if (bytes[0] != (uint8_t)(reqSid + 0x40)) { r.note = "unexpected sid"; return r; }
     r.ok = true;
     r.data.assign(bytes.begin() + 1, bytes.end());
     return r;
+}
+
+void UdsClient::setLockoutFile(const std::string& path) {
+    lockoutFile_ = path;
+    std::ifstream in(path);
+    long long until = 0;
+    if (in >> until) keyLockoutUntilMs_ = std::min(until, nowMs() + kKeyLockoutMs);
+}
+
+void UdsClient::startKeyLockout() {
+    keyLockoutUntilMs_ = nowMs() + kKeyLockoutMs;
+    Log::instance().warn("  Further unlock attempts are blocked for 10 min. Double-check "
+                         "the key and the level before trying again.");
+    if (lockoutFile_.empty()) return;
+    std::ofstream out(lockoutFile_, std::ios::trunc);
+    out << keyLockoutUntilMs_ << "\n";
+    out.close();
+    if (!out) Log::instance().warn("  Could not save the lockout; it ends if the app is closed.");
 }
 
 bool UdsClient::enterExtendedSession() {
@@ -140,14 +165,15 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
         Log::instance().good("  unlocked (67 " + hexu::toHex(std::vector<uint8_t>{keySub}, false) + ").");
         return true;
     }
-    if (!kresp.ok)
+    // Rejected or unanswered: the cluster may have counted this as a failed
+    // attempt either way, so don't let another key follow it straight away.
+    if (kresp.nrc)
         Log::instance().error("  key rejected (7F 27 " +
                               hexu::toHex(std::vector<uint8_t>{kresp.nrc}, false) + " " +
                               nrcName(kresp.nrc) + ").");
-    if (kresp.nrc == 0x35 || kresp.nrc == 0x36) {
-        keyLockoutUntilMs_ = nowMs() + kKeyLockoutMs;
-        Log::instance().warn("  Further unlock attempts are blocked for 10 min. Double-check "
-                             "the key and the level before trying again.");
-    }
+    else
+        Log::instance().error("  key not confirmed (" + (kresp.note.empty() ? std::string("bad reply")
+                                                                           : kresp.note) + ").");
+    startKeyLockout();
     return false;
 }

@@ -1,4 +1,7 @@
 #pragma once
+#include "flow/ClusterVariants.h"
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -15,10 +18,13 @@ class ITransport {
 public:
     virtual ~ITransport() = default;
 
-    // Writing is OFF unless the operator turns it on for this connection. Even
-    // then, only the 9-byte coding write passes the wire gate below. Disconnect
-    // and every reconnect start with writes off again.
-    void setWritesEnabled(bool on) { writesEnabled_ = on; }
+    // Writing is OFF unless the operator turns it on for one write. Even then,
+    // only the 9-byte coding write passes the wire gate below, and only
+    // kWriteBudget times. Disconnect and every reconnect start with writes off.
+    void setWritesEnabled(bool on) {
+        writesEnabled_ = on;
+        writesLeft_    = on ? kWriteBudget : 0;
+    }
     bool writesEnabled() const { return writesEnabled_; }
     virtual std::vector<uint8_t> request(const std::string& hexPdu, int timeoutMs = 2000) = 0;
     virtual bool isConnected() const = 0;
@@ -30,18 +36,38 @@ public:
     // nullopt if the adapter didn't answer.
     virtual std::optional<double> batteryVoltage() = 0;
 
-    // READ-ONLY service allowlist shared by every transport: session control
-    // (subfn 1/3 only), ReadDTC/ReadData/ReadMemory, SecurityAccess and
-    // TesterPresent. Anything else (writes, resets, routines, downloads) is refused.
+    // True only while this transport addresses the cluster itself. The CAN ids
+    // are editable for reads, but a write never goes to any other module.
+    virtual bool targetsCluster() const = 0;
+
+    static constexpr int      kClusterTxId = 0x60A;
+    static constexpr int      kClusterRxId = 0x481;
+    static constexpr uint32_t kEepromBase  = 0x10000000u;
+    static constexpr uint32_t kEepromSize  = 16384u;
+
+    // READ-ONLY allowlist shared by every transport, as exact PDU shapes rather
+    // than service ids: session control (default/extended), ReadDataByIdentifier,
+    // ReadMemoryByAddress inside the 16 KB EEPROM window, the two SecurityAccess
+    // levels this tool uses, and TesterPresent. Anything else is refused.
     static bool isAllowedReadOnly(const std::vector<uint8_t>& pdu) {
         if (pdu.empty()) return false;
         switch (pdu[0]) {
-            case 0x10: {
-                int sub = pdu.size() > 1 ? (pdu[1] & 0x7F) : -1;
-                return sub == 1 || sub == 3;
+            case 0x10:
+                return pdu.size() == 2 && (pdu[1] == 0x01 || pdu[1] == 0x03);
+            case 0x22:
+                return pdu.size() == 3;
+            case 0x23: {
+                if (pdu.size() != 7 || pdu[1] != 0x14 || pdu[6] == 0) return false;
+                uint32_t addr = beAddr(pdu);
+                return addr >= kEepromBase && addr - kEepromBase < kEepromSize &&
+                       addr - kEepromBase + pdu[6] <= kEepromSize;
             }
-            case 0x19: case 0x1A: case 0x21: case 0x22: case 0x23: case 0x27: case 0x3E:
-                return true;
+            case 0x27:
+                if (pdu.size() == 2)  return pdu[1] == 0x09 || pdu[1] == 0x0D;  // seed
+                if (pdu.size() == 10) return pdu[1] == 0x0A || pdu[1] == 0x0E;  // key
+                return false;
+            case 0x3E:
+                return pdu.size() == 2 && pdu[1] == 0x00;
             default:
                 return false;
         }
@@ -51,25 +77,43 @@ public:
     // explicitly enabled writing: WriteMemoryByAddress of exactly the 9-byte AMG
     // coding window. alfid 0x14 (4-byte address, 1-byte length), address exactly
     // 0x100001D0 (kBase 0x10000000 + coding offset 0x01D0), length exactly 9, so
-    // the PDU is "3D 14 10 00 01 D0 09" + 9 data bytes = 16 bytes. Any other
-    // address, length, or service is refused at the wire even with writes on.
-    // Kept here, next to the read allowlist, so the whole wire policy is in one
-    // place; the Ic204 coding offset mirrors these values.
+    // the PDU is "3D 14 10 00 01 D0 09" + 9 data bytes = 16 bytes. The data must
+    // be a value this tool understands (cleared or a known preset). Any other
+    // address, length, value or service is refused at the wire even with writes
+    // on. Kept here, next to the read allowlist, so the whole wire policy is in
+    // one place; the Ic204 coding offset mirrors these values.
     static constexpr uint32_t kCodingWriteAddr = 0x100001D0u;
     static constexpr int      kCodingWriteLen  = 9;
+    // One write, plus two attempts at putting the old bytes back. Nothing in the
+    // app needs more, so a bug can't loop on the EEPROM.
+    static constexpr int      kWriteBudget     = 3;
     static bool isAllowedCodingWrite(const std::vector<uint8_t>& pdu) {
         if (pdu.size() != 7 + (size_t)kCodingWriteLen) return false;
         if (pdu[0] != 0x3D || pdu[1] != 0x14) return false;
-        uint32_t addr = ((uint32_t)pdu[2] << 24) | ((uint32_t)pdu[3] << 16) |
-                        ((uint32_t)pdu[4] << 8)  |  (uint32_t)pdu[5];
-        return addr == kCodingWriteAddr && pdu[6] == (uint8_t)kCodingWriteLen;
+        if (beAddr(pdu) != kCodingWriteAddr || pdu[6] != (uint8_t)kCodingWriteLen) return false;
+        std::array<uint8_t, 9> value{};
+        std::copy(pdu.begin() + 7, pdu.end(), value.begin());
+        return variants::isRecognized(value);
     }
 
-    // Single gate every transport uses before putting a PDU on the bus.
-    static bool isAllowed(const std::vector<uint8_t>& pdu, bool writesEnabled) {
-        return isAllowedReadOnly(pdu) || (writesEnabled && isAllowedCodingWrite(pdu));
+    // Single gate every transport calls right before putting a PDU on the bus.
+    // A passing write spends one unit of the budget.
+    bool gate(const std::vector<uint8_t>& pdu) {
+        if (isAllowedReadOnly(pdu)) return true;
+        if (!writesEnabled_ || writesLeft_ <= 0 || !targetsCluster() ||
+            !isAllowedCodingWrite(pdu))
+            return false;
+        --writesLeft_;
+        return true;
     }
 
 protected:
     bool writesEnabled_ = false;
+    int  writesLeft_    = 0;
+
+private:
+    static uint32_t beAddr(const std::vector<uint8_t>& pdu) {
+        return ((uint32_t)pdu[2] << 24) | ((uint32_t)pdu[3] << 16) |
+               ((uint32_t)pdu[4] << 8)  |  (uint32_t)pdu[5];
+    }
 };

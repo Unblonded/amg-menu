@@ -2,25 +2,22 @@
 #include "flow/ClusterVariants.h"
 #include "util/Log.h"
 #include "util/Hex.h"
-#include <fstream>
+#include "util/SafeFile.h"
+#include <chrono>
 #include <ctime>
 #include <cstdio>
+#include <fstream>
+#include <thread>
 
 static std::string hex9(const std::array<uint8_t, 9>& b) {
     return hexu::toHex(std::vector<uint8_t>(b.begin(), b.end()));
 }
 
-std::array<uint8_t, 9> Ic204Coding::readCoding(bool& ok) {
-    std::array<uint8_t, 9> out{};
-    auto d = io_.readBytes(Ic204Backup::kCodingOff, 9);
-    ok = d.size() >= 9;
-    if (ok) for (int i = 0; i < 9; ++i) out[i] = d[i];
-    return out;
+static void sleepMs(int ms) {
+    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
-                                      const std::string& dir, const std::string& swTag,
-                                      const char* kind) {
+static std::string stampNow() {
     std::time_t tt = std::time(nullptr);
     std::tm tm{};
 #if defined(_WIN32)
@@ -32,108 +29,176 @@ std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
     std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                   tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return stamp;
+}
+
+// Written straight to disk, so a crash or power loss mid-write still leaves a
+// record of what was on the cluster and what was being written to it.
+static bool journal(const std::string& dir, const std::string& text) {
+    return safefile::appendLine(dir + "/ic204_write_journal.log", stampNow() + "  " + text);
+}
+
+std::optional<std::array<uint8_t, 9>> Ic204Coding::readStable(int attempts, int delayMs) {
+    std::optional<std::array<uint8_t, 9>> last;
+    for (int i = 0; i < attempts; ++i) {
+        if (i) sleepMs(delayMs);
+        auto d = io_.readBytes(Ic204Backup::kCodingOff, 9);
+        if (d.size() != 9) { last.reset(); continue; }
+        std::array<uint8_t, 9> cur{};
+        std::copy(d.begin(), d.end(), cur.begin());
+        if (last && *last == cur) return cur;
+        last = cur;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> Ic204Coding::readNeighbours() {
+    auto sig  = io_.readBytes(Ic204Backup::kSigOffset, 16);
+    auto tail = io_.readBytes(Ic204Backup::kCodingOff + 9, 7);
+    if (sig.size() != 16 || tail.size() != 7) return std::nullopt;
+    sig.insert(sig.end(), tail.begin(), tail.end());
+    return sig;
+}
+
+std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
+                                      const std::string& dir, const std::string& swTag,
+                                      const char* kind) {
     std::string base = dir + "/ic204_0x1D0_" + std::string(kind ? kind : "before") + "_" +
-                       (swTag.empty() ? std::string("dump") : swTag) + "_" + stamp;
-    std::ofstream bin(base + ".bin", std::ios::binary);
-    if (!bin) { Log::instance().error("Could not save 0x1D0 bytes: " + base + ".bin"); return {}; }
-    bin.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    bin.close();
-    if (!bin) { Log::instance().error("Write failed saving 0x1D0 bytes: " + base + ".bin"); return {}; }
-    std::ofstream txt(base + ".txt");
+                       (swTag.empty() ? std::string("dump") : swTag) + "_" + stampNow();
+    std::string bin = safefile::freshPath(base, ".bin");
+    if (!safefile::writeNew(bin, bytes.data(), bytes.size())) return {};
+    std::ofstream txt(bin.substr(0, bin.size() - 4) + ".txt");
     if (txt) {
         txt << "IC204 AMG coding window (0x01D0), 9 bytes.\n"
+            << "sw:  " << (swTag.empty() ? std::string("(not identified)") : swTag) << "\n"
             << "hex: " << hex9(bytes) << "\n"
             << "Write these exact bytes back to 0x1D0 to restore this state.\n";
         txt.close();
     }
-    return base + ".bin";
+    return bin;
 }
 
-Ic204Coding::Result Ic204Coding::writeCoding(const std::array<uint8_t, 9>& target,
-                                             const std::string& dir, const std::string& swTag) {
+Ic204Coding::Result Ic204Coding::finish(Result r, Result::Status status,
+                                        const std::string& message, const Request& req) {
+    using S = Result::Status;
+    r.status  = status;
+    r.message = message;
+    if (r.ok()) Log::instance().good(message);
+    else if (status == S::VerifyFailedRestored) Log::instance().warn(message);
+    else Log::instance().error(message);
+    if (!r.oldBytesPath.empty())
+        journal(req.dir, "result: " + message + " (read-back " + hex9(r.after) + ")");
+    return r;
+}
+
+Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
+    using S = Result::Status;
     Result r;
 
-    if (!io_.verifySignature()) {
-        r.status = Result::Status::AbortedSignature;
-        r.message = "Signature at 0x1C0 did not verify - refusing to write.";
-        Log::instance().error(r.message);
-        return r;
-    }
+    if (!variants::isRecognized(req.target))
+        return finish(r, S::AbortedBadTarget,
+                      "Target " + hex9(req.target) + " is not cleared or a known preset - "
+                      "refusing to write.", req);
 
-    bool ok = false;
-    r.before = readCoding(ok);
-    if (!ok) {
-        r.status = Result::Status::AbortedReadCurrent;
-        r.message = "Could not read the current 0x1D0 bytes - refusing to write.";
-        Log::instance().error(r.message);
-        return r;
-    }
+    if (!io_.verifySignature())
+        return finish(r, S::AbortedSignature,
+                      "Signature at 0x1C0 did not verify - refusing to write.", req);
+
+    auto current = readStable(kPreWriteReads, 0);
+    if (!current)
+        return finish(r, S::AbortedReadCurrent,
+                      "Could not read the current 0x1D0 bytes reliably - refusing to write.", req);
+    r.before = *current;
     Log::instance().info("  current 0x1D0: " + hex9(r.before));
 
+    // The operator confirmed a specific change; a different one is not approved.
+    if (r.before != req.expectedCurrent)
+        return finish(r, S::AbortedChanged,
+                      "0x1D0 is now " + hex9(r.before) + ", not the " + hex9(req.expectedCurrent) +
+                      " you confirmed - refusing to write. Probe again.", req);
+
     // Never overwrite bytes we don't understand.
-    bool recognized = variants::isAllFF(r.before) || !variants::matchAll(r.before).empty();
-    if (!recognized) {
-        r.status = Result::Status::AbortedUnrecognized;
-        r.message = "0x1D0 holds data matching no known preset - refusing to write for safety.";
-        Log::instance().error(r.message);
-        return r;
+    if (!variants::isRecognized(r.before) && !req.allowUnrecognizedCurrent)
+        return finish(r, S::AbortedUnrecognized,
+                      "0x1D0 holds data matching no known preset - refusing to write for safety.",
+                      req);
+
+    if (r.before == req.target) {
+        r.after = r.before;
+        return finish(r, S::NothingToDo, "0x1D0 already equals the target - nothing written.", req);
     }
 
-    if (r.before == target) {
-        r.after = r.before;
-        r.status = Result::Status::NothingToDo;
-        r.message = "0x1D0 already equals the target - nothing written.";
-        Log::instance().good(r.message);
-        return r;
-    }
+    auto nearBefore = readNeighbours();
+    if (!nearBefore)
+        return finish(r, S::AbortedReadCurrent,
+                      "Could not read the bytes around 0x1D0 - refusing to write.", req);
 
     // Save the old bytes BEFORE touching anything.
-    r.oldBytesPath = saveOldBytes(r.before, dir, swTag);
-    if (r.oldBytesPath.empty()) {
-        r.status = Result::Status::AbortedOldBackupFailed;
-        r.message = "Could not save the pre-write bytes - refusing to write.";
-        Log::instance().error(r.message);
-        return r;
-    }
+    r.oldBytesPath = saveOldBytes(r.before, req.dir, req.swTag);
+    if (r.oldBytesPath.empty())
+        return finish(r, S::AbortedOldBackupFailed,
+                      "Could not save the pre-write bytes - refusing to write.", req);
     Log::instance().good("  pre-write bytes saved: " + r.oldBytesPath);
+    if (!journal(req.dir, "write: sw " + req.swTag + "  " + hex9(r.before) + " -> " +
+                          hex9(req.target) + "  old bytes in " + r.oldBytesPath))
+        return finish(r, S::AbortedOldBackupFailed,
+                      "Could not record the write in the journal - refusing to write.", req);
 
-    std::vector<uint8_t> tgt(target.begin(), target.end());
-    Log::instance().info("  writing 0x1D0 <- " + hex9(target));
+    if (req.interlock) {
+        std::string stop = req.interlock();
+        if (!stop.empty())
+            return finish(r, S::AbortedInterlock, "Write stopped before sending: " + stop, req);
+    }
+
+    std::vector<uint8_t> tgt(req.target.begin(), req.target.end());
+    Log::instance().info("  writing 0x1D0 <- " + hex9(req.target));
     auto w = uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, tgt);
-    if (!w.ok) {
-        r.status = Result::Status::WriteFailed;
-        r.message = "Write rejected (" + (w.note.empty() ? std::string("no 7D") : w.note) +
-                    ") - cluster unchanged.";
-        Log::instance().error(r.message);
-        return r;
+    std::string why = w.note.empty() ? std::string("no 7D") : w.note;
+
+    // Whatever the reply said, only the bytes themselves show what happened.
+    sleepMs(req.settleMs);
+    auto after = readStable(kPostWriteReads, req.settleMs);
+    if (!after)
+        return finish(r, S::VerifyUnknown,
+                      "WRITE STATE UNKNOWN: the write was sent (" + (w.ok ? std::string("7D") : why) +
+                      ") but 0x1D0 can't be read back. Keep the ignition on and the charger "
+                      "connected, reconnect, and probe. Old bytes are in " + r.oldBytesPath + ".",
+                      req);
+    r.after = *after;
+
+    if (r.after == req.target) {
+        auto nearAfter = readNeighbours();
+        if (!nearAfter || *nearAfter != *nearBefore)
+            return finish(r, S::NeighboursChanged,
+                          "0x1D0 verified, but the bytes around it " +
+                          std::string(nearAfter ? "changed" : "could not be re-read") +
+                          ". Compare against your full backup before driving.", req);
+        return finish(r, S::Ok, "Write verified: 0x1D0 now " + hex9(r.after) +
+                                ". Cycle the ignition to apply it.", req);
     }
 
-    r.after = readCoding(ok);
-    if (ok && r.after == target) {
-        r.status = Result::Status::Ok;
-        r.message = "Write verified: 0x1D0 now " + hex9(r.after) + ".";
-        Log::instance().good(r.message);
-        return r;
-    }
+    if (r.after == r.before)
+        return finish(r, S::WriteFailed,
+                      (w.ok ? std::string("The cluster acknowledged the write but 0x1D0 did not change")
+                            : "Write refused (" + why + ")") +
+                      " - read back and confirmed the cluster is unchanged.", req);
 
-    // Read-back wrong: put the old bytes back.
-    Log::instance().error("  read-back mismatch (got " + (ok ? hex9(r.after) : std::string("no read")) +
+    // Neither old nor new: put the old bytes back.
+    Log::instance().error("  read-back mismatch (got " + hex9(r.after) +
                           ") - restoring the old bytes.");
-    auto rb = uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr,
-                                        std::vector<uint8_t>(r.before.begin(), r.before.end()));
-    bool ok2 = false;
-    auto check = readCoding(ok2);
-    if (rb.ok && ok2 && check == r.before) {
-        r.after = check;
-        r.status = Result::Status::VerifyFailedRestored;
-        r.message = "Write did not verify; the original bytes were restored and confirmed.";
-        Log::instance().warn(r.message);
-        return r;
+    std::vector<uint8_t> old(r.before.begin(), r.before.end());
+    for (int i = 0; i < kRestoreTries; ++i) {
+        uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, old);
+        sleepMs(req.settleMs);
+        auto check = readStable(kPostWriteReads, req.settleMs);
+        if (!check) continue;
+        r.after = *check;
+        if (r.after == r.before)
+            return finish(r, S::VerifyFailedRestored,
+                          "Write did not verify; the original bytes were restored and confirmed.",
+                          req);
     }
-    r.after = ok2 ? check : std::array<uint8_t, 9>{};
-    r.status = Result::Status::VerifyFailedNotRestored;
-    r.message = "WRITE DID NOT VERIFY AND RESTORE FAILED. Do not power-cycle. Old bytes are in " +
-                r.oldBytesPath + ".";
-    Log::instance().error(r.message);
-    return r;
+    return finish(r, S::VerifyFailedNotRestored,
+                  "WRITE DID NOT VERIFY AND RESTORE FAILED. Do not power-cycle. Old bytes are in " +
+                  r.oldBytesPath + ".", req);
 }

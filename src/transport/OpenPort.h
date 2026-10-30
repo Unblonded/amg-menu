@@ -13,11 +13,9 @@
 // at 500 kbit/s, installs a receive filter on rxId, and frames requests as
 // "att5 <len> 0\r\n" + raw CAN bytes.
 //
-// Always enforces a READ-ONLY service allowlist at the transport boundary
-// (there is no switch to turn it off): only
-// session control (subfn 1/3), ReadDTC/ReadData/ReadMemory, SecurityAccess and
-// TesterPresent are allowed out. Any write service is refused before it reaches
-// the wire — matching this tool's probe-only contract.
+// Every request passes ITransport::gate() at the transport boundary: reads by
+// exact shape, plus the one 9-byte coding write while writing is enabled. Anything
+// else is refused before it reaches the wire.
 class OpenPort : public ITransport {
 public:
     struct Config {
@@ -31,6 +29,9 @@ public:
     void disconnect() override;
     bool isConnected() const override { return port_.isOpen() && channelOpen_; }
     const char* name() const override { return "OpenPort 2.0"; }
+    bool targetsCluster() const override {
+        return cfg_.txId == kClusterTxId && cfg_.rxId == kClusterRxId;
+    }
     // "atr 16" -> "arr 16 <millivolts>". On USB power alone (not plugged into
     // the car) it reads about 0.1 V.
     std::optional<double> batteryVoltage() override;

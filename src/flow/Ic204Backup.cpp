@@ -1,6 +1,7 @@
 #include "flow/Ic204Backup.h"
 #include "util/Log.h"
 #include "util/Hex.h"
+#include "util/SafeFile.h"
 #include <fstream>
 #include <ctime>
 #include <cstdio>
@@ -49,6 +50,13 @@ int Ic204Backup::probeBlockSize() {
         Log::instance().info("  block size " + std::to_string(sz) + " not served.");
     }
     return 0;
+}
+
+bool Ic204Backup::Dump::covers(int offset, int length) const {
+    if (data.empty() || offset < 0 || offset + length > kEepromSize) return false;
+    for (int c = offset / kChunk; c <= (offset + length - 1) / kChunk; ++c)
+        if (!readable[c]) return false;
+    return true;
 }
 
 bool Ic204Backup::Dump::complete() const {
@@ -231,15 +239,11 @@ std::string Ic204Backup::saveDump(const Dump& dump,
     // std::string, not a fixed buffer: a long backup folder must not truncate the name.
     std::string base = dir + "/ic204_" + (swTag.empty() ? std::string("dump") : swTag) + "_" +
                        stamp + (partial ? "_PARTIAL" : "");
-    std::string name = base + ".bin";
-    std::ofstream f(name, std::ios::binary);
-    if (!f) { Log::instance().error("Could not write backup: " + name); return {}; }
-    f.write(reinterpret_cast<const char*>(data.data()), data.size());
-    f.close();
-    if (!f) { Log::instance().error("Write failed (disk full?): " + name); return {}; }
+    std::string name = safefile::freshPath(base, ".bin");
+    if (!safefile::writeNew(name, data.data(), data.size())) return {};
     if (partial) {
         // Sidecar map, so nobody mistakes the 00-filled gaps for real data.
-        std::string mapName = base + ".txt";
+        std::string mapName = name.substr(0, name.size() - 4) + ".txt";
         std::ofstream m(mapName);
         m << "IC204 EEPROM PARTIAL backup - NOT a complete image.\n\n"
           << "The cluster refused these ranges without SecurityAccess (7F 23 33).\n"

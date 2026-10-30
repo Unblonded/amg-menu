@@ -7,9 +7,9 @@
 // Reference table of IC204 cluster display-configuration presets at 0x1D0.
 //
 // These are NOT secrets or keys — they are display/gauge configuration byte
-// patterns used purely for READ-ONLY comparison here: the analyzer reads the
-// live 9 bytes and reports which preset (if any) matches and, for a chosen
-// target, exactly which byte offsets differ. This build never writes them.
+// patterns. The analyzer compares the live 9 bytes against them, and this table
+// is also the complete list of values the coding write will accept: a value
+// that is neither cleared nor listed here can never reach the bus.
 //
 // 0xFF across the field means the configuration is cleared/off. Eight-byte
 // presets are padded with 0xFF to a 9-byte compare window.
@@ -65,6 +65,11 @@ inline std::vector<const Preset*> matchAll(const std::array<uint8_t, 9>& read9) 
         if (ok) out.push_back(&p);
     }
     return out;
+}
+
+// The only 9-byte values this tool will overwrite, or write.
+inline bool isRecognized(const std::array<uint8_t, 9>& b) {
+    return isAllFF(b) || !matchAll(b).empty();
 }
 
 inline const Preset* match(const std::array<uint8_t, 9>& read9) {

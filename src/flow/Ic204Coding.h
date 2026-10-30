@@ -3,45 +3,74 @@
 #include "flow/Ic204Backup.h"
 #include "transport/ITransport.h"
 #include <array>
+#include <functional>
+#include <optional>
 #include <string>
 #include <cstdint>
 
 // Writes the 9-byte AMG coding window at 0x1D0, and ONLY that window. This is
 // the single place in the app that changes the cluster, and it is deliberately
-// cautious, matching how the Android app does it:
+// cautious, matching how the Android app does it and going further:
 //
-//   1. verify the 0x1C0 signature (confirm we're on IC204),
-//   2. read the current 9 bytes,
-//   3. refuse if they are neither cleared (all FF) nor a known preset
-//      (never overwrite data we don't understand),
-//   4. save the current bytes to a file BEFORE writing,
-//   5. write the target,
-//   6. read the bytes back and compare,
-//   7. on mismatch, write the old bytes back and verify the restore.
+//   1. refuse a target that is neither cleared (all FF) nor a known preset,
+//   2. verify the 0x1C0 signature (confirm we're on IC204),
+//   3. read the current 9 bytes twice, and refuse unless both reads agree with
+//      what the operator was shown when they confirmed,
+//   4. refuse if they are neither cleared nor a known preset (never overwrite
+//      data we don't understand), except an explicit restore,
+//   5. snapshot the neighbouring bytes,
+//   6. save the current bytes to a file, and journal the intent, BEFORE writing,
+//   7. run the caller's last-moment interlock (voltage, cancel),
+//   8. write the target, once,
+//   9. read back whatever the write's reply said: no answer or a rejection does
+//      not prove the cluster is unchanged,
+//  10. if the bytes are wrong, write the old bytes back and verify the restore.
+//      If they can't be read at all, write nothing more: a blind write can only
+//      add to what is already unknown.
+//  11. check the neighbouring bytes were left alone, and journal the outcome.
 //
 // SecurityAccess (levels 9 and 13) and the transport's write-enable must already
 // be set up by the caller; the transport additionally refuses any 3D write that
-// is not exactly this window.
+// is not exactly this window with a recognized value.
 class Ic204Coding {
 public:
     static_assert(ITransport::kCodingWriteAddr == Ic204Backup::kBase + Ic204Backup::kCodingOff,
                   "coding write address must match the read offset");
+    static_assert(ITransport::kEepromBase == Ic204Backup::kBase &&
+                  ITransport::kEepromSize == (uint32_t)Ic204Backup::kEepromSize,
+                  "wire gate read window must match the backup window");
     static_assert(ITransport::kCodingWriteLen == 9, "coding window is 9 bytes");
+
+    struct Request {
+        std::array<uint8_t, 9> target{};
+        std::array<uint8_t, 9> expectedCurrent{};  // the bytes the operator confirmed over
+        bool        allowUnrecognizedCurrent = false; // restore only: lets a bad state be fixed
+        std::string dir;                           // pre-write file + journal go here
+        std::string swTag;                         // tags the file name
+        // Called immediately before the write. Non-empty = the reason to stop.
+        std::function<std::string()> interlock;
+        int         settleMs = 300;                // wait between read-back attempts
+    };
 
     struct Result {
         enum class Status {
             Ok,                       // written and read back equal to target
             NothingToDo,              // already equal to target
+            AbortedBadTarget,         // target is not FF and not a known preset
             AbortedSignature,         // 0x1C0 check failed
-            AbortedReadCurrent,       // couldn't read the current 9 bytes
+            AbortedReadCurrent,       // couldn't read the bytes reliably
+            AbortedChanged,           // bytes differ from what the operator confirmed
             AbortedUnrecognized,      // current bytes are not FF and not a known preset
             AbortedOldBackupFailed,   // couldn't save the old bytes -> never wrote
-            WriteFailed,              // the write itself was rejected / no response
+            AbortedInterlock,         // the last-moment check said stop -> never wrote
+            WriteFailed,              // refused, and verified that nothing changed
             VerifyFailedRestored,     // read-back wrong, old bytes written back OK
-            VerifyFailedNotRestored,  // read-back wrong AND restore failed (worst case)
+            VerifyFailedNotRestored,  // read-back wrong AND restore failed -> keep power on
+            VerifyUnknown,            // write sent, bytes can't be read -> state unknown
+            NeighboursChanged,        // target verified, but bytes nearby changed
         };
         Status                 status = Status::AbortedSignature;
-        std::array<uint8_t, 9> before{};
+        std::array<uint8_t, 9> before{};       // bytes read before the write
         std::array<uint8_t, 9> after{};        // read-back after the write
         std::string            oldBytesPath;   // where the pre-write bytes were saved
         std::string            message;
@@ -50,19 +79,27 @@ public:
 
     Ic204Coding(UdsClient& uds, Ic204Backup& io) : uds_(uds), io_(io) {}
 
-    // `dir` is where the pre-write byte file is saved; `swTag` tags its name.
-    Result writeCoding(const std::array<uint8_t, 9>& target,
-                       const std::string& dir, const std::string& swTag);
+    Result writeCoding(const Request& req);
 
     // Save 9 bytes to a timestamped file with a short header. Returns the path.
     // `kind` tags the filename/header: "before" for a pre-write snapshot (the
     // default, used by writeCoding) or e.g. "saved" for a standalone backup.
+    // Never overwrites an earlier file; the saved bytes are read back.
     static std::string saveOldBytes(const std::array<uint8_t, 9>& bytes,
                                     const std::string& dir, const std::string& swTag,
                                     const char* kind = "before");
 
 private:
-    std::array<uint8_t, 9> readCoding(bool& ok);
+    static constexpr int kPreWriteReads  = 4;
+    static constexpr int kPostWriteReads = 12;   // ~3 s at the default settle time
+    static constexpr int kRestoreTries   = 2;    // matches ITransport::kWriteBudget - 1
+
+    // Two reads in a row that agree, so a late reply can't pass for the answer.
+    std::optional<std::array<uint8_t, 9>> readStable(int attempts, int delayMs);
+    // The bytes around the window: 0x1C0-0x1CF and 0x1D9-0x1DF.
+    std::optional<std::vector<uint8_t>> readNeighbours();
+    Result finish(Result r, Result::Status status, const std::string& message, const Request& req);
+
     UdsClient&   uds_;
     Ic204Backup& io_;
 };

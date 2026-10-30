@@ -8,6 +8,7 @@
 #include "flow/Ic204Backup.h"
 #include "flow/CodingAnalyzer.h"
 #include "flow/Ic204Coding.h"
+#include "flow/WriteGate.h"
 
 #include <string>
 #include <vector>
@@ -58,6 +59,12 @@ private:
     void startDetect();
     void applyDetect();   // UI thread: copy the worker's detection into the settings
     bool requireChecklist() const;
+    // Forget everything learned about the cluster: a new connection may be a
+    // different one. UI thread, worker idle.
+    void resetConnectionState();
+    // Current write preconditions, for the panel and the worker's start check.
+    writegate::State writeState(bool restore) const;
+    std::string readSwId();    // worker: the 10-digit SW, or "" if none answers
     bool unlockBoth(); // helper run inside worker
     // Worker: extended session + signature check. Reads need no SecurityAccess;
     // only if the cluster refuses with 7F 23 33 does this fall back to unlocking.
@@ -106,6 +113,7 @@ private:
     std::string                    lastBackupPath_;
     std::string                    lastCodingBackupPath_; // standalone 9-byte 0x1D0 backup
     std::vector<uint8_t>           lastDump_;
+    bool                           backupCoversCoding_ = false; // this connection
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
     char                           backupDir_[512];
@@ -122,6 +130,7 @@ private:
     std::array<uint8_t, 9>         writeTarget_{};
     std::string                    writeTargetLabel_;
     bool                           writeIsRestore_ = false;
+    bool                           writeFileUntagged_ = false; // restore file names no SW
     Ic204Coding::Result            lastWrite_;
     bool                           haveWriteResult_ = false;
     std::unique_ptr<ISeedKeyProvider> unlockProvider_;       // built per write

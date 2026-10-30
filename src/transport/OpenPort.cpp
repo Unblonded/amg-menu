@@ -307,7 +307,7 @@ std::vector<uint8_t> OpenPort::request(const std::string& hexPdu, int timeoutMs)
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
 
-    if (!isAllowed(pdu, writesEnabled_)) {
+    if (!gate(pdu)) {
         char b[112];
         std::snprintf(b, sizeof(b),
                       "OpenPort: SID 0x%02X refused at transport (not an allowed %s).",

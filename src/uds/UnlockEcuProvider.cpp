@@ -6,7 +6,10 @@
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
+#include <chrono>
 #include <cstring>
 #include <vector>
 #endif
@@ -69,16 +72,36 @@ std::optional<std::array<uint8_t, 8>> UnlockEcuProvider::computeKey(const SeedKe
     }
 
     ::close(fds[1]);
+    // A hung tool must not hold the session open for ever: the seed has a short
+    // life anyway. Bounded in size too, since only a short hex key is expected.
     std::string out;
     char buf[256];
-    ssize_t n;
-    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0) out.append(buf, n);
+    bool timedOut = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kTimeoutSec);
+    while (out.size() < 4096) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now()).count();
+        pollfd pfd{fds[0], POLLIN, 0};
+        if (left <= 0 || ::poll(&pfd, 1, (int)left) <= 0) { timedOut = true; break; }
+        ssize_t n = ::read(fds[0], buf, sizeof(buf));
+        if (n <= 0) break;
+        out.append(buf, n);
+    }
     ::close(fds[0]);
+    if (timedOut) ::kill(pid, SIGKILL);
     int status = 0;
     ::waitpid(pid, &status, 0);
 
+    if (timedOut) {
+        Log::instance().error("UnlockECU: timed out after " + std::to_string(kTimeoutSec) + " s.");
+        return std::nullopt;
+    }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
         Log::instance().error("UnlockECU: could not run '" + exe_ + "' (not found / not executable).");
+        return std::nullopt;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        Log::instance().error("UnlockECU: the tool failed, so its output was not used as a key.");
         return std::nullopt;
     }
     auto key = parseKey(out);

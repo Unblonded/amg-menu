@@ -6,8 +6,9 @@ A small Dear ImGui desktop tool for the Mercedes **IC204** instrument cluster.
 EEPROM, and reports which bytes at `0x1D0` would need to change for a given
 display preset. Writing the **9-byte AMG coding window at `0x1D0`** is possible
 but **off until you turn it on**, and even then both transports refuse at the
-wire any write that is not exactly that window — no other address, length, or
-service can ever be written. See **Writing the AMG coding** below.
+wire any write that is not exactly that window with a known value — no other
+address, length, value or service can ever be written. See **Writing the AMG
+coding** below.
 
 ## What it does
 
@@ -42,25 +43,75 @@ read with `7F 23 33` (securityAccessDenied) does the app fall back to the
 
 ## Writing the AMG coding (optional, off by default)
 
-Writing changes the cluster. The app keeps the risk as small as it can:
+Writing changes the cluster. The app keeps the risk as small as it can, but it
+can't remove it: see **What the app can't protect you from** below.
 
-- **Only `0x1D0`, only 9 bytes.** The wire gate in both transports permits a
-  single write PDU — `3D 14 10 00 01 D0 09` + 9 bytes — and nothing else, and
-  only while writing is armed. A wrong address or length never reaches the bus.
-- **Preconditions.** Connected, vehicle checklist ticked, `0x1D0` backed up this
-  session (a full EEPROM backup **or** the standalone 9-byte backup), `0x1D0`
-  probed, and the current bytes recognized (cleared `FF` or a known preset).
-  Unrecognized bytes are never overwritten.
-- **Before/after.** The current 9 bytes are saved to
-  `ic204_0x1D0_before_*.bin` first; the new bytes are then written, read back,
-  and compared. If the read-back is wrong, the old bytes are written back and
-  re-verified.
-- **Restore.** *Restore 0x1D0 from file…* loads a previously saved 9-byte `.bin`
-  (exactly 9 bytes, or it's rejected) and writes it back through the very same
-  gated, armed, read-back-verified path — the way to undo a coding change.
-- **Arming.** You must tick *Arm writing* and type `WRITE` in the confirmation
-  dialog. Writing re-locks the cluster (default session) as soon as it finishes,
-  and every connect/disconnect starts with writing off again.
+**What can reach the bus.** Both transports use one wire gate, checked right
+before anything is sent:
+
+- Reads are allowed by exact shape, inside the 16 KB EEPROM window. Resets,
+  routines, downloads, `2E` and every other service are refused.
+- The only write is `3D 14 10 00 01 D0 09` + 9 bytes, and the 9 bytes must be
+  cleared (`FF`) or a known preset. Any other address, length or value never
+  reaches the bus, even from a bug.
+- It passes only while writing is enabled, only to the cluster's CAN ids
+  (`60A`/`481`), and at most 3 times per attempt (the write + 2 tries at putting
+  the old bytes back).
+
+**Before a write starts**, all of these must hold (the panel lists them):
+
+- Connected, vehicle checklist ticked, and the CAN ids are the cluster's.
+- SW identified, `0x1D0` backed up and `0x1D0` probed **on this connection**.
+  Disconnecting forgets all of it, because the next connection may be a different
+  car. A partial backup that skipped `0x1D0` doesn't count.
+- Current bytes recognized (cleared `FF` or a known preset). Only a restore can
+  replace unrecognized bytes.
+- Battery **12.2-15.5 V** at the adapter. This is a hard stop, and no reading
+  counts as a fail.
+- *Arm writing* ticked, then `WRITE` typed. Arming covers one attempt.
+
+**During a write:**
+
+- The battery is re-read, and the cluster must still report the same SW.
+- `0x1C0` signature checked; current bytes read twice, and they must match what
+  you confirmed on screen.
+- The current bytes are saved to `ic204_0x1D0_before_*.bin` (never overwriting
+  another file, and read back to prove it worked), and the attempt is recorded in
+  `ic204_write_journal.log` before anything is sent.
+- Battery and Cancel are checked one last time, then the write goes out **once**.
+  It is never re-sent automatically.
+- The bytes are always read back, whatever the reply said. A lost reply doesn't
+  mean nothing changed, and an acknowledgement doesn't mean it worked.
+
+**Outcomes:**
+
+| You see | Meaning | What to do |
+|---|---|---|
+| Write verified | New bytes confirmed | Cycle the ignition to apply |
+| Refused / unchanged | Read back: nothing changed | Fix the cause, try again |
+| Original bytes restored | Wrong bytes appeared; old ones put back and confirmed | Don't retry until you know why |
+| WRITE STATE UNKNOWN | Sent, but can't be read back. The app won't write blind | Keep ignition and charger on, reconnect, probe |
+| RESTORE FAILED | Wrong bytes, and they couldn't be put back | Don't power-cycle. Use the old bytes file |
+| Bytes around it changed | `0x1D0` is right but nearby bytes differ | Compare with your full backup before driving |
+
+**Restore.** *Restore 0x1D0 from file...* loads a saved 9-byte `.bin` and writes
+it through the same path. The file must be exactly 9 bytes, must hold `FF` or a
+known preset, and can't come from a different SW (read from its name). If the
+cluster currently holds unrecognized bytes, a restore can still replace them: that
+is what it's for. You must type `OVERWRITE` instead, and those bytes are saved first.
+
+### What the app can't protect you from
+
+- **It can't see the car.** Stationary, engine off and charger connected are your
+  word, not measured facts.
+- **It can't tell which preset suits your car.** It only knows the value is a
+  valid one. Picking the wrong display or suspension variant is on you, though
+  *Restore* puts it back.
+- **Power loss or a dead cluster during the write itself.** Software can't stop
+  the battery or cable failing in that instant. Use a real charger and a USB cable,
+  not Bluetooth.
+- **Everything here has only been tested against simulators.** The write has
+  not been proven on a real cluster. Do the first one with a full backup in hand.
 
 ### SecurityAccess key
 
@@ -96,21 +147,42 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
 - Run the car on a battery charger; a stable supply matters even for reads.
   The app won't touch the car until you tick the vehicle checklist (stationary,
   engine off, ignition on, charger connected). The header shows the live battery
-  voltage, and the app warns before a backup or probe below 12.2 V.
-- Both transports refuse every service except reads and — only while writing is
-  armed — the one 9-byte `0x1D0` coding write (see above). Nothing else can be
-  written, and the raw ELM327 AT-command path is private to the adapter setup code.
+  voltage, and the app warns before a backup or probe below 12.2 V. Writes are
+  refused outright outside 12.2-15.5 V.
+- Everything goes through the wire gate described above. The raw ELM327
+  AT-command path is private to the adapter setup code, and an ELM327 sends only
+  the bytes the gate checked.
 - Pick the right adapter type. The OpenPort bring-up never sends a bare CR,
   which an ELM327 treats as "repeat last command" (possibly a write left by
-  another app). The ELM327 path refuses any device that doesn't identify as one.
-- SecurityAccess (fallback only, see above): an all-zero seed (already unlocked) sends no key. After a
-  rejected key, unlock is blocked for 10 minutes so wrong keys can't push the
-  cluster's failed-attempt counter. While you paste a key, TesterPresent keeps the
-  session open. Disconnecting returns the cluster to the default session.
+  another app). The ELM327 path refuses any device that doesn't identify as one,
+  and refuses to connect if setup fails: a refused `ATSH` would otherwise send
+  requests to every module on the bus.
+- SecurityAccess (fallback only, see above): an all-zero seed (already unlocked)
+  sends no key. After a rejected or unanswered key, unlock is blocked for 10
+  minutes so wrong keys can't push the cluster's failed-attempt counter. The block
+  survives a restart (`.ic204_key_lockout` next to the app). While you paste a key,
+  TesterPresent keeps the session open. A write attempt, and disconnecting, both
+  end in the default session.
+- Late replies can't pass for the current answer: replies must match the request's
+  service, and `0x1D0` is only trusted when two reads agree.
 - Memory reads are confined to the 16 KB EEPROM window, and the backup is read
-  twice and compared before it's saved.
+  twice and compared before it's saved. Backups never overwrite an existing file,
+  are flushed to disk, and are read back.
 - The full backup `.bin` is your safety net — keep it off the machine.
 - `.bin` dumps are git-ignored; never commit a vehicle's EEPROM.
+
+## Testing
+
+`safety-tests` runs the write path against a simulated cluster, and both adapters
+against simulated hardware, including lost replies, half-applied writes and a dead
+bus. It needs no car or GUI.
+
+```sh
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+Run it after any change to `src/transport`, `src/uds` or `src/flow`.
 
 ## Layout
 
@@ -119,7 +191,9 @@ src/transport/  SerialPort, Elm327, OpenPort (+parser), AdapterDetect, ITranspor
 src/uds/        UdsClient (10/22/23/27/3E reads + scoped 3D write),
                 SeedKeyProvider, UnlockEcuProvider
 src/cbf/        CbfFile (read-only identifier extraction)
-src/flow/       Ic204Backup, CodingAnalyzer, Ic204Coding (write), ClusterVariants
-src/util/       Hex, Log, ExePath
+src/flow/       Ic204Backup, CodingAnalyzer, Ic204Coding (write), WriteGate,
+                ClusterVariants
+src/util/       Hex, Log, ExePath, SafeFile
 src/app/ ui/    App panels + theme, FileDialog
+tests/          safety-tests: simulated cluster and adapters
 ```

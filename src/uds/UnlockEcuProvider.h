@@ -25,6 +25,7 @@ public:
     static std::optional<std::array<uint8_t, 8>> parseKey(const std::string& stdoutText);
 
 private:
+    static constexpr int kTimeoutSec = 15;
     std::string exe_;
     std::string db_;
 };

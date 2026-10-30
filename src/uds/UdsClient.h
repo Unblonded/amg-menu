@@ -14,7 +14,6 @@
 //   0x27 SecurityAccess             (seed/key handshake — key via provider)
 //   0x3E TesterPresent              (keep-alive)
 //   0x3D WriteMemoryByAddress       (coding window only; off unless enabled)
-//   0x11 ECUReset                   (available but NOT called by any flow here)
 //
 // WriteMemoryByAddress is restricted to the 9-byte AMG coding window by the
 // transport wire gate; there is no WriteDataByIdentifier.
@@ -34,6 +33,9 @@ public:
 
     void setSeedKeyProvider(ISeedKeyProvider* p) { provider_ = p; }
 
+    // Keeps the key lockout in a file, so restarting the app can't clear it.
+    void setLockoutFile(const std::string& path);
+
     // --- services ---
     bool enterExtendedSession();
     // Back to the default session; the cluster re-locks SecurityAccess.
@@ -50,9 +52,10 @@ public:
 
     // Full SecurityAccess for one level pair (seedSub e.g. 0x09, keySub 0x0A).
     // Uses the provider to turn the seed into a key. Returns true if unlocked.
-    // An all-zero seed means "already unlocked": no key is sent. After a rejected
-    // key, further attempts are refused for kKeyLockoutMs so repeated wrong keys
-    // can't run up the cluster's failed-attempt counter.
+    // An all-zero seed means "already unlocked": no key is sent. After any key
+    // that wasn't accepted, including one that got no answer, further attempts
+    // are refused for kKeyLockoutMs so repeated wrong keys can't run up the
+    // cluster's failed-attempt counter.
     bool securityAccess(uint8_t seedSub, uint8_t keySub, int providerLevel,
                         const std::string& sw);
 
@@ -60,10 +63,12 @@ public:
 
 private:
     Response transact(const std::string& hexPdu, int timeoutMs = 2000);
+    void     startKeyLockout();
 
     static constexpr long long kKeyLockoutMs = 10 * 60 * 1000;
 
     ITransport*        t_        = nullptr;
     ISeedKeyProvider*  provider_ = nullptr;
-    long long          keyLockoutUntilMs_ = 0;
+    long long          keyLockoutUntilMs_ = 0;    // wall clock: survives a restart
+    std::string        lockoutFile_;
 };

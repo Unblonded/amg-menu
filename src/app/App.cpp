@@ -31,6 +31,7 @@ App::App() {
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
         [this](const SeedKeyRequest& r) { return onKeyRequest(r); });
     uds_.setSeedKeyProvider(provider_.get());
+    uds_.setLockoutFile(exepath::dir() + "/.ic204_key_lockout");
     devices_ = SerialPort::list();
     // Default target to the AIRMATIC 3-pot colour preset if present.
     const auto& t = variants::table();
@@ -105,19 +106,19 @@ std::optional<std::array<uint8_t, 8>> App::onKeyRequest(const SeedKeyRequest& re
     // the diagnostic session alive meanwhile or it drops back to the default
     // session and the key is refused.
     while (!kx_.cv.wait_for(lk, std::chrono::seconds(2),
-                            [this]{ return kx_.answered || kx_.cancelled; })) {
+                            [this]{ return kx_.answered || kx_.cancelled || cancel_.load(); })) {
         lk.unlock();
         uds_.testerPresent();
         lk.lock();
     }
     kx_.pending = false;
-    if (kx_.cancelled) return std::nullopt;
+    if (!kx_.answered) return std::nullopt;
     return kx_.key;
 }
 
 bool App::unlockBoth() {
     const std::string& sw = identifiedSw_;
-    uds_.enterExtendedSession();
+    if (!uds_.enterExtendedSession()) { Log::instance().error("No extended session - stopped."); return false; }
     Log::instance().info("SecurityAccess level 9 (27 09)...");
     if (!uds_.securityAccess(0x09, 0x0A, 9, sw)) { Log::instance().error("Level 9 not opened - stopped."); return false; }
     Log::instance().info("SecurityAccess level 0D (27 0D)...");
@@ -151,7 +152,37 @@ bool App::requireChecklist() const {
     return false;
 }
 
+void App::resetConnectionState() {
+    vehicleConfirmed_   = false;
+    writeArmed_         = false;
+    identifiedSw_.clear();
+    lastBackupPath_.clear();
+    lastCodingBackupPath_.clear();
+    lastDump_.clear();
+    backupCoversCoding_ = false;
+    coding_             = {};
+    haveWriteResult_    = false;
+}
+
+writegate::State App::writeState(bool restore) const {
+    ITransport* t = active_.load();
+    writegate::State s;
+    s.connected          = connected_.load();
+    s.checklist          = vehicleConfirmed_;
+    s.swIdentified       = !identifiedSw_.empty();
+    s.backupCoversCoding = backupCoversCoding_;
+    s.probed             = coding_.read;
+    s.currentRecognized  = coding_.read && variants::isRecognized(coding_.current);
+    s.addressesCluster   = t && t->targetsCluster();
+    s.volts              = batteryV_.load();
+    s.armed              = writeArmed_;
+    s.restore            = restore;
+    return s;
+}
+
 void App::startConnect() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    resetConnectionState();
     if (deviceIdx_ < 0 || deviceIdx_ >= (int)devices_.size()) {
         Log::instance().error("Select a serial device first."); return;
     }
@@ -186,6 +217,8 @@ void App::startConnect() {
 }
 
 void App::startDisconnect() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    resetConnectionState();
     runOnWorker([this]() {
         connected_.store(false);                 // stop the voltage poller first
         if (ITransport* t = active_.load()) { uds_.enterDefaultSession(); t->disconnect(); }
@@ -218,35 +251,42 @@ void App::applyDetect() {
     }
 }
 
+std::string App::readSwId() {
+    // SW0 identification: try the primary DID then a short fallback set.
+    const uint16_t dids[] = {0xF121, 0xF153, 0xF150, 0xF17C, 0xF111};
+    for (uint16_t did : dids) {
+        auto r = uds_.readDataByIdentifier(did);
+        if (!r.ok || r.data.size() < 2) continue;
+        // data = [DID_hi, DID_lo, payload...]
+        std::string digits;
+        for (size_t i = 2; i < r.data.size(); ++i) {
+            uint8_t c = r.data[i];
+            if (c >= '0' && c <= '9') digits.push_back((char)c);
+        }
+        if (digits.size() >= 10) {
+            digits.resize(10);
+            char b[48]; std::snprintf(b, sizeof(b), "SW0 = %s (via 22 %04X)", digits.c_str(), did);
+            Log::instance().good(b);
+            return digits;
+        }
+    }
+    return {};
+}
+
 void App::startIdentify() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
     runOnWorker([this]() {
         uds_.enterExtendedSession();
-        // SW0 identification: try the primary DID then a short fallback set.
-        const uint16_t dids[] = {0xF121, 0xF153, 0xF150, 0xF17C, 0xF111};
-        for (uint16_t did : dids) {
-            auto r = uds_.readDataByIdentifier(did);
-            if (!r.ok || r.data.size() < 2) continue;
-            // data = [DID_hi, DID_lo, payload...]
-            std::string digits;
-            for (size_t i = 2; i < r.data.size(); ++i) {
-                uint8_t c = r.data[i];
-                if (c >= '0' && c <= '9') digits.push_back((char)c);
-            }
-            if (digits.size() >= 10) {
-                identifiedSw_ = digits.substr(0, 10);
-                char b[48]; std::snprintf(b, sizeof(b), "SW0 = %s (via 22 %04X)",
-                                          identifiedSw_.c_str(), did);
-                Log::instance().good(b);
-                if (cbf_.loaded())
-                    Log::instance().info(cbf_.hasIdentifier(identifiedSw_)
-                        ? "  Matches an identifier in the loaded CBF."
-                        : "  Not found among loaded CBF identifiers (informational).");
-                return;
-            }
+        identifiedSw_ = readSwId();
+        if (identifiedSw_.empty()) {
+            Log::instance().warn("Could not identify a 10-digit SW0 from the usual DIDs.");
+            return;
         }
-        Log::instance().warn("Could not identify a 10-digit SW0 from the usual DIDs.");
+        if (cbf_.loaded())
+            Log::instance().info(cbf_.hasIdentifier(identifiedSw_)
+                ? "  Matches an identifier in the loaded CBF."
+                : "  Not found among loaded CBF identifiers (informational).");
     }, "Identify SW");
 }
 
@@ -263,6 +303,8 @@ void App::startBackup() {
         if (dump.empty()) { Log::instance().warn("Backup produced no data."); return; }
         try { fs::create_directories(backupDir_); } catch (...) {}
         std::string path = Ic204Backup::saveDump(dump, backupDir_, identifiedSw_);
+        // A partial backup can skip 0x1D0, and a failed save holds nothing.
+        if (!path.empty() && dump.covers(Ic204Backup::kCodingOff, 9)) backupCoversCoding_ = true;
         lastDump_       = std::move(dump.data);
         lastBackupPath_ = path;
     }, "Full EEPROM backup");
@@ -287,6 +329,7 @@ void App::startBackupCoding() {
         std::string path = Ic204Coding::saveOldBytes(arr, dir, swTag, "saved");
         if (path.empty()) { Log::instance().error("Failed to save the 9-byte backup."); return; }
         lastCodingBackupPath_ = path;
+        backupCoversCoding_   = true;
         Log::instance().info("Saved 0x1D0 (9 bytes): " + path);
     }, "Backup coding (0x1D0, 9 bytes)");
 }
@@ -306,27 +349,52 @@ void App::startProbe() {
 void App::startWriteCoding() {
     // Preconditions are also enforced in the UI; re-checked here so the worker
     // never writes on a stale click.
-    if (!connected_.load())      { Log::instance().error("Not connected."); return; }
-    if (!requireChecklist())     return;
-    if (!writeArmed_)            { Log::instance().error("Writing is not armed."); return; }
-    if (lastBackupPath_.empty() && lastCodingBackupPath_.empty()) {
-        Log::instance().error("Back up 0x1D0 (full EEPROM or the 9 bytes) before writing.");
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    if (const char* why = writegate::blocker(writeState(writeIsRestore_))) {
+        Log::instance().error(why);
         return;
     }
-    if (!coding_.read)           { Log::instance().error("Probe 0x1D0 before writing."); return; }
+    if (useAutoKey_ && (!unlockExe_[0] || !unlockDb_[0])) {
+        Log::instance().error("Set the UnlockECU console and db.json paths first.");
+        return;
+    }
 
-    std::array<uint8_t, 9> target = writeTarget_;
+    Ic204Coding::Request req;
+    req.target                   = writeTarget_;
+    req.expectedCurrent          = coding_.current;
+    req.allowUnrecognizedCurrent = writeIsRestore_;
+    req.dir                      = backupDir_;
+    req.swTag                    = identifiedSw_;
     std::string label = writeTargetLabel_;
-    std::string swTag = identifiedSw_;
-    std::string dir   = backupDir_;
+    std::string probeTarget = variants::table()[targetIdx_].label;
     Log::instance().info("Write target 0x1D0 = " +
-                         hexu::toHex(std::vector<uint8_t>(target.begin(), target.end())) +
+                         hexu::toHex(std::vector<uint8_t>(req.target.begin(), req.target.end())) +
                          (label.empty() ? std::string() : "  (" + label + ")"));
+
+    writeArmed_ = false;   // one arming, one write attempt, whatever happens next
 
     // Pick the key source for this write.
     bool autoKey = useAutoKey_;
     std::string exe = unlockExe_, db = unlockDb_;
-    runOnWorker([this, target, swTag, dir, autoKey, exe, db]() {
+    runOnWorker([this, req, autoKey, exe, db, probeTarget]() mutable {
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
+
+        // A fresh reading: the header's can be 3 s old, and no reading means no car.
+        auto voltsFault = [t]() -> std::string {
+            auto v = t->batteryVoltage();
+            if (v && writegate::voltsOk(static_cast<float>(*v))) return {};
+            char b[80];
+            if (v) std::snprintf(b, sizeof(b), "battery at %.2f V (needs %.1f-%.1f V).", *v,
+                                 writegate::kMinVolts, writegate::kMaxVolts);
+            else   std::snprintf(b, sizeof(b), "the adapter gave no battery reading.");
+            return b;
+        };
+        if (std::string fault = voltsFault(); !fault.empty()) {
+            Log::instance().error("Write aborted: " + fault);
+            return;
+        }
+
         if (autoKey) {
             unlockProvider_ = std::make_unique<UnlockEcuProvider>(exe, db);
             uds_.setSeedKeyProvider(unlockProvider_.get());
@@ -336,22 +404,37 @@ void App::startWriteCoding() {
         struct Restore { UdsClient& u; CallbackSeedKeyProvider* p; ~Restore(){ u.setSeedKeyProvider(p); } }
             restore{uds_, provider_.get()};
 
-        ITransport* t = active_.load();
-        if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
-        if (!unlockBoth()) { Log::instance().error("Write aborted: cluster not unlocked."); return; }
-        t->setWritesEnabled(true);
-        struct Disarm { ITransport* t; ~Disarm(){ if (t) t->setWritesEnabled(false); } } disarm{t};
-
         Ic204Backup io(uds_);
-        Ic204Coding coder(uds_, io);
-        try { fs::create_directories(dir); } catch (...) {}
-        lastWrite_ = coder.writeCoding(target, dir, swTag);
-        haveWriteResult_ = true;
-        uds_.enterDefaultSession();   // re-lock immediately after
+        {
+            // Back to the default session on every way out of this block, so a
+            // failed attempt doesn't leave the cluster unlocked.
+            struct Relock { UdsClient& u; ~Relock(){ u.enterDefaultSession(); } } relock{uds_};
+
+            // Same cluster as the one everything above was checked against?
+            uds_.enterExtendedSession();
+            if (std::string sw = readSwId(); sw != req.swTag) {
+                Log::instance().error("Write aborted: the cluster now reports SW '" + sw +
+                                      "', not " + req.swTag + ".");
+                return;
+            }
+            if (!unlockBoth()) { Log::instance().error("Write aborted: cluster not unlocked."); return; }
+
+            req.interlock = [this, voltsFault]() -> std::string {
+                if (cancel_.load()) return "cancelled.";
+                return voltsFault();
+            };
+            t->setWritesEnabled(true);
+            struct Disarm { ITransport* t; ~Disarm(){ if (t) t->setWritesEnabled(false); } } disarm{t};
+
+            Ic204Coding coder(uds_, io);
+            try { fs::create_directories(req.dir); } catch (...) {}
+            lastWrite_ = coder.writeCoding(req);
+            haveWriteResult_ = true;
+        }
 
         // refresh the on-screen coding view
         CodingAnalyzer an(io);
-        coding_ = an.probe(variants::table()[targetIdx_].label);
+        coding_ = an.probe(probeTarget);
     }, "Write AMG coding (0x1D0)");
 }
 
@@ -368,13 +451,18 @@ void App::openRestoreDialog() {
                               std::to_string(buf.size()) + "): " + *picked);
         return;
     }
-    std::copy(buf.begin(), buf.end(), writeTarget_.begin());
+    std::array<uint8_t, 9> bytes{};
+    std::copy(buf.begin(), buf.end(), bytes.begin());
     std::string name = *picked;
     auto slash = name.find_last_of("/\\");
     if (slash != std::string::npos) name = name.substr(slash + 1);
-    writeTargetLabel_ = "restore from " + name;
-    writeIsRestore_   = true;
-    writeConfirm_[0]  = 0;
+    std::string problem = writegate::restoreFileProblem(bytes, name, identifiedSw_);
+    if (!problem.empty()) { Log::instance().error(problem); return; }
+    writeTarget_       = bytes;
+    writeTargetLabel_  = "restore from " + name;
+    writeIsRestore_    = true;
+    writeFileUntagged_ = writegate::swTagOf(name).empty();
+    writeConfirm_[0]   = 0;
     ImGui::OpenPopup("Confirm coding write");
 }
 
@@ -651,21 +739,22 @@ void App::drawWritePanel() {
                        "written; the old bytes are saved first and the result is read back "
                        "and verified. Keep a charger on the battery.");
 
-    // Preconditions. A write is allowed once a backup exists this session -
-    // either the full EEPROM dump or at least the 9 coding bytes. Every write
-    // also auto-saves the current bytes immediately before touching the cluster.
-    bool haveBackup = !lastBackupPath_.empty() || !lastCodingBackupPath_.empty();
-    bool probed     = coding_.read;
-    bool recognized = probed && (coding_.stateLabel.rfind("UNRECOGNIZED", 0) != 0);
+    // Preconditions, as the worker will re-check them. The worker owns this state
+    // while it runs, so it is only looked at when idle.
+    bool idle = !busy();
+    writegate::State ws = idle ? writeState(false) : writegate::State{};
     auto req = [](bool ok, const char* label) {
         ImGui::TextColored(ok ? theme::kGood : theme::kWarn, ok ? "[x] %s" : "[ ] %s", label);
     };
     ImGui::Dummy(ImVec2(0, 2));
-    req(connected_.load(), "connected");
-    req(vehicleConfirmed_, "vehicle checklist ticked");
-    req(haveBackup, "0x1D0 backed up this session (full EEPROM or the 9 bytes)");
-    req(probed, "0x1D0 probed");
-    if (probed) req(recognized, "current 0x1D0 is recognized (FF or a known preset)");
+    req(ws.connected, "connected");
+    req(ws.checklist, "vehicle checklist ticked");
+    req(ws.addressesCluster, "talking to the cluster (CAN ids 60A/481)");
+    req(ws.swIdentified, "SW identified on this connection");
+    req(ws.backupCoversCoding, "0x1D0 backed up on this connection (full EEPROM or the 9 bytes)");
+    req(ws.probed, "0x1D0 probed");
+    if (ws.probed) req(ws.currentRecognized, "current 0x1D0 is recognized (FF or a known preset)");
+    req(writegate::voltsOk(ws.volts), "battery 12.2-15.5 V at the adapter");
 
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::Checkbox("Use UnlockECU console for the key", &useAutoKey_);
@@ -679,23 +768,29 @@ void App::drawWritePanel() {
     }
 
     ImGui::Dummy(ImVec2(0, 4));
-    ImGui::Checkbox("Arm writing (10-char gate below)", &writeArmed_);
+    ImGui::Checkbox("Arm writing (one write; re-arm for the next)", &writeArmed_);
 
     const auto& tgt = variants::table()[targetIdx_];
-    bool canWrite = !busy() && writeArmed_ && connected_.load() && vehicleConfirmed_ &&
-                    haveBackup && probed && recognized;
+    ws.armed = writeArmed_;
+    bool canWrite = idle && writegate::blocker(ws) == nullptr;
+    writegate::State rs = ws;
+    rs.restore = true;     // a restore can also fix bytes we don't recognize
+    bool canRestore = idle && writegate::blocker(rs) == nullptr;
     ImGui::BeginDisabled(!canWrite);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
     if (ImGui::Button("Write preset 0x1D0...", ImVec2(200, 30))) {
         writeTarget_      = tgt.bytes;
         writeTargetLabel_ = tgt.label;
         writeIsRestore_   = false;
+        writeFileUntagged_ = false;
         writeConfirm_[0]  = 0;
         ImGui::OpenPopup("Confirm coding write");
     }
     ImGui::PopStyleColor();
+    ImGui::EndDisabled();
     ImGui::SameLine();
     // Restore writes bytes loaded from a saved file, through the same gated path.
+    ImGui::BeginDisabled(!canRestore);
     if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -706,8 +801,10 @@ void App::drawWritePanel() {
     if (haveWriteResult_ && !busy()) {
         ImGui::Dummy(ImVec2(0, 4));
         using S = Ic204Coding::Result::Status;
-        ImVec4 c = lastWrite_.ok() ? theme::kGood
-                 : (lastWrite_.status == S::VerifyFailedNotRestored ? theme::kError : theme::kWarn);
+        bool severe = lastWrite_.status == S::VerifyFailedNotRestored ||
+                      lastWrite_.status == S::VerifyUnknown ||
+                      lastWrite_.status == S::NeighboursChanged;
+        ImVec4 c = lastWrite_.ok() ? theme::kGood : (severe ? theme::kError : theme::kWarn);
         ImGui::PushStyleColor(ImGuiCol_Text, c);
         ImGui::TextWrapped("%s", lastWrite_.message.c_str());
         ImGui::PopStyleColor();
@@ -729,20 +826,29 @@ void App::drawWriteConfirmModal() {
     ImGui::TextUnformatted(writeIsRestore_ ? "This restores saved bytes to the instrument cluster."
                                            : "This writes to the instrument cluster.");
     ImGui::PopStyleColor();
+    if (!writeIsRestore_)
+        ImGui::TextColored(theme::kWarn, "The app can't tell which preset suits this car. "
+                                         "Be sure this is the right one.");
+    if (writeFileUntagged_)
+        ImGui::TextColored(theme::kWarn, "This file's name has no SW number, so it can't be "
+                                         "checked against this cluster.");
     ImGui::Dummy(ImVec2(0, 2));
     ImGui::Text("0x1D0 now : %s", cur.c_str());
     ImGui::Text("will write: %s", to.c_str());
     if (!writeTargetLabel_.empty())
         ImGui::TextColored(theme::kMuted, "            %s", writeTargetLabel_.c_str());
-    float v = batteryV_.load();
-    if (v >= 0.0f && v < 12.2f)
-        ImGui::TextColored(theme::kWarn, "Battery %.2f V - a charger is strongly advised.", v);
+    // Replacing bytes we don't understand gets its own, harder-to-type word.
+    bool overUnknown = !variants::isRecognized(coding_.current);
+    const char* word = overUnknown ? "OVERWRITE" : "WRITE";
+    if (overUnknown)
+        ImGui::TextColored(theme::kError, "The current bytes match no known preset. They will be "
+                                          "saved to a file first.");
     ImGui::Dummy(ImVec2(0, 4));
-    ImGui::TextUnformatted("Type WRITE to confirm:");
+    ImGui::Text("Type %s to confirm:", word);
     ImGui::SetNextItemWidth(120);
     ImGui::InputText("##wc", writeConfirm_, sizeof(writeConfirm_));
 
-    bool typed = std::string(writeConfirm_) == "WRITE";
+    bool typed = std::string(writeConfirm_) == word;
     ImGui::BeginDisabled(!typed);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
     if (ImGui::Button("Write now", ImVec2(130, 0))) {

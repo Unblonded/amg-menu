@@ -27,6 +27,7 @@ public:
     void disconnect() override;
     bool isConnected() const override { return port_.isOpen(); }
     const char* name() const override { return "ELM327"; }
+    bool targetsCluster() const override;
     // "ATRV" -> e.g. "12.6V".
     std::optional<double> batteryVoltage() override;
 
@@ -43,6 +44,8 @@ private:
     // purpose: it bypasses the read-only allowlist, so only fixed setup
     // commands built in this file may go through it.
     std::string at(const std::string& cmd, int timeoutMs = 1500, bool quiet = false);
+    // at() for setup the link depends on: true only if the adapter replied OK.
+    bool atOk(const std::string& cmd);
     static std::optional<double> parseVolts(const std::string& reply);
     // Discard any bytes still arriving from an earlier command so a late reply
     // can't be taken as the answer to the next one.

@@ -55,6 +55,7 @@ add_executable(amg-menu
     src/app/App.cpp
     src/util/Log.cpp
     src/util/ExePath.cpp
+    src/util/SafeFile.cpp
     src/transport/SerialPort.cpp
     src/transport/Elm327.cpp
     src/transport/OpenPortParser.cpp
@@ -83,3 +84,24 @@ if(APPLE)
         "-framework Cocoa" "-framework IOKit" "-framework CoreVideo"
         "-framework CoreFoundation")
 endif()
+
+# ---- safety tests: a simulated cluster and adapters, no car or GUI needed ----
+enable_testing()
+add_executable(safety-tests
+    tests/safety_tests.cpp
+    src/util/Log.cpp
+    src/util/SafeFile.cpp
+    src/transport/SerialPort.cpp
+    src/transport/Elm327.cpp
+    src/transport/OpenPortParser.cpp
+    src/transport/OpenPort.cpp
+    src/uds/UdsClient.cpp
+    src/uds/UnlockEcuProvider.cpp
+    src/flow/Ic204Backup.cpp
+    src/flow/Ic204Coding.cpp
+)
+target_include_directories(safety-tests PRIVATE src)
+if(APPLE)
+    target_link_libraries(safety-tests PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
+add_test(NAME safety-tests COMMAND safety-tests)

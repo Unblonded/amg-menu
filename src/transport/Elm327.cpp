@@ -53,6 +53,19 @@ std::string Elm327::at(const std::string& cmd, int timeoutMs, bool quiet) {
     return reply;
 }
 
+bool Elm327::atOk(const std::string& cmd) {
+    if (at(cmd).find("OK") != std::string::npos) return true;
+    Log::instance().error("ELM327 refused " + cmd + " - not continuing.");
+    return false;
+}
+
+bool Elm327::targetsCluster() const {
+    char tx[8], rx[8];
+    std::snprintf(tx, sizeof(tx), "%03X", kClusterTxId);
+    std::snprintf(rx, sizeof(rx), "%03X", kClusterRxId);
+    return cfg_.txHeader == tx && cfg_.rxFilter == rx;
+}
+
 std::optional<double> Elm327::parseVolts(const std::string& reply) {
     auto digit = reply.find_first_of("0123456789");
     if (digit == std::string::npos) return std::nullopt;
@@ -84,13 +97,18 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
         port_.close();
         return false;
     }
-    at("ATL0");               // linefeeds off
-    at("ATS0");               // spaces off
-    at("ATH1");               // headers on (so we can see source ids)
-    at("ATSP6");              // protocol 6: ISO 15765-4 CAN 11/500
-    at("ATCAF1");             // CAN auto-formatting (ELM does ISO-TP)
-    at("ATSH" + cfg_.txHeader);
-    at("ATCRA" + cfg_.rxFilter);
+    // These must all take effect. If ATSH were refused the adapter would keep its
+    // default header and send to every module on the bus, not just the cluster.
+    if (!atOk("ATL0") ||      // linefeeds off
+        !atOk("ATS0") ||      // spaces off
+        !atOk("ATH1") ||      // headers on (so we can see source ids)
+        !atOk("ATSP6") ||     // protocol 6: ISO 15765-4 CAN 11/500
+        !atOk("ATCAF1") ||    // CAN auto-formatting (ELM does ISO-TP)
+        !atOk("ATSH" + cfg_.txHeader) ||
+        !atOk("ATCRA" + cfg_.rxFilter)) {
+        port_.close();
+        return false;
+    }
     if (cfg_.useCanFlowControl) {
         at("ATCFC1");
         // Set flow control explicitly so it always goes to the cluster's request
@@ -176,7 +194,7 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
     if (!port_.isOpen()) return {};
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
-    if (!isAllowed(pdu, writesEnabled_)) {
+    if (!gate(pdu)) {
         char b[112];
         std::snprintf(b, sizeof(b),
                       "ELM327: SID 0x%02X refused at transport (not an allowed %s).",
@@ -185,22 +203,28 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
         return {};
     }
     int to = timeoutMs > 0 ? timeoutMs : defaultTimeoutMs_;
-    auto bytes = exchange(hexPdu, to);
+    // Send the bytes the gate approved, not the caller's text: fromHex skips
+    // whitespace, so the text could carry a CR and a second command.
+    const std::string wire = hexu::toHex(pdu, false);
+    auto bytes = exchange(wire, to);
 
     // 7F xx 78 = responsePending. The ELM returns to its prompt shortly after it
     // and drops the real answer that follows, so re-send the request with the
     // longest adapter wait instead. Never re-send a SecurityAccess key (27, even
     // subfunction): a repeat could count as a failed attempt and lock the cluster.
+    // Never re-send a write either: the first may still be going into the EEPROM,
+    // so report no answer and let the caller read back what actually happened.
     auto isPending = [](const std::vector<uint8_t>& r) {
         return r.size() >= 3 && r[0] == 0x7F && r[2] == 0x78;
     };
     bool isKeySend = pdu[0] == 0x27 && pdu.size() > 1 && (pdu[1] & 1) == 0;
-    if (isPending(bytes) && !isKeySend) {
+    bool isWrite = pdu[0] == 0x3D;
+    if (isPending(bytes) && !isKeySend && !isWrite) {
         at("ATAT0");                                  // adaptive timing off
         at("ATSTFF");                                 // max wait (~1 s per frame)
         for (int i = 0; i < kPendingRetries && isPending(bytes); ++i) {
             Log::instance().info("  7F .. 78 (pending) - re-sending with long timeout...");
-            bytes = exchange(hexPdu, std::max(to, 5000));
+            bytes = exchange(wire, std::max(to, 5000));
         }
         at("ATST32");                                 // back to defaults
         at("ATAT1");
@@ -218,10 +242,11 @@ std::vector<uint8_t> Elm327::exchange(const std::string& hexPdu, int timeoutMs) 
 
     std::string up = raw;
     for (auto& c : up) c = std::toupper((unsigned char)c);
-    if (up.find("NO DATA") != std::string::npos ||
-        up.find("CAN ERROR") != std::string::npos ||
-        up.find("BUFFER FULL") != std::string::npos ||
-        up.find("?") != std::string::npos) {
+    bool adapterError = false;
+    for (const char* e : {"NO DATA", "ERROR", "BUFFER FULL", "BUS BUSY", "STOPPED", "UNABLE",
+                          "LV RESET", "ACT ALERT", "LP ALERT", "?"})
+        if (up.find(e) != std::string::npos) adapterError = true;
+    if (adapterError) {
         std::string tidy = raw;
         std::replace(tidy.begin(), tidy.end(), '\r', ' ');
         std::replace(tidy.begin(), tidy.end(), '\n', ' ');

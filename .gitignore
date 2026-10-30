@@ -6,6 +6,8 @@ cmake-build-*/
 # backups produced at runtime (never commit a car's EEPROM dump)
 *.bin
 /backups/
+ic204_write_journal.log
+.ic204_key_lockout
 
 # editor / OS
 .vscode/

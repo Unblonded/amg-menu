@@ -23,6 +23,7 @@ public:
         std::vector<bool>    readable;  // one flag per kChunk-byte chunk
         bool empty() const { return data.empty(); }
         bool complete() const;
+        bool covers(int offset, int length) const;   // were these bytes actually read?
         int  protectedBytes() const;
         // [start, end) byte ranges that could not be read
         std::vector<std::pair<int, int>> protectedRanges() const;
