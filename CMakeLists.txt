@@ -65,6 +65,8 @@ add_executable(amg-menu MACOSX_BUNDLE
     src/cbf/CbfFile.cpp
     src/flow/Ic204Backup.cpp
     src/flow/CodingAnalyzer.cpp
+    src/uds/Ic204KeyAlgo.cpp
+    src/uds/Ic204SaltTable.cpp
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Coding.cpp
 )
@@ -99,6 +101,8 @@ add_executable(safety-tests
     src/transport/OpenPortParser.cpp
     src/transport/OpenPort.cpp
     src/uds/UdsClient.cpp
+    src/uds/Ic204KeyAlgo.cpp
+    src/uds/Ic204SaltTable.cpp
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Backup.cpp
     src/flow/Ic204Coding.cpp

@@ -14,6 +14,7 @@
 #include "util/Hex.h"
 #include "util/SafeFile.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -882,34 +883,60 @@ static void testSecurityAccess() {
         CHECK(u.securityAccess(0x09, 0x0A, 9, "2049022903"));
         CHECK(t.testers >= 1);
     }
-    CHECK(UnlockEcuProvider::parseKey("0102030405060708\n").has_value());
-    CHECK(!UnlockEcuProvider::parseKey("0102").has_value());
-    CHECK(!UnlockEcuProvider::parseKey("UnlockECU exception: x").has_value());
 }
 
+// The embedded IC204 key algorithm: known seed/key vectors (from UnlockECU's own
+// IC204 test suite), plus the auto-detect behaviour of the in-process provider.
 static void testUnlockTool() {
-    std::string dir = freshDir();
-    auto tool = [&](const char* name, const std::string& body) {
-        std::string p = dir + "/" + name;
-        std::ofstream(p) << "#!/bin/sh\n" << body << "\n";
-        fs::permissions(p, fs::perms::owner_all);
-        return p;
+    struct V { const char* sw; int level; const char* seed; const char* key; };
+    static const V vectors[] = {
+        {"2049022600", 13, "AABBCCDD11223344", "78FB61DFBB7AEE66"},
+        {"2049022600", 9,  "0000000000000000", "7FE64EA513E37FD5"},
+        {"2049022600", 9,  "1122334455667788", "621AC552C1968E5D"},
+        {"2049022600", 9,  "FEEDFACE0BAD1DEA", "6DFC86ECD8288A30"},
+        {"2049022903", 13, "C1EBF4F94CA0A7A6", "49D4BE45A0B6DFF3"},
+        {"2049022903", 9,  "5C97A0A552FB0205", "D8F169D68D5D17B6"},
+        {"2049028902", 13, "AABBCCDD11223344", "DF47B87060F6DDBD"},
+        {"2049028902", 9,  "0000000000000000", "9B61CBED072F82E9"},
+        {"2129026108", 1,  "0000000000000000", "D632404B132FE12B"},
+        {"2129026108", 13, "0000000000000000", "162FA93147161D00"},
+        {"2129026108", 13, "28C1050F7B52C7CE", "AC12805D446FDF54"},
+        {"2129026108", 13, "537C818A537C818A", "7FD7DCB083DCFB46"},
+        {"2129026108", 3,  "0000000000000000", "6552C46251393265"},
+        {"2129026108", 9,  "0000000000000000", "B83B5E73528197D3"},
+        {"2129026108", 9,  "05E8242E8011F8FF", "B73353CD123F6837"},
+        {"2129026108", 9,  "212A2F38F98A8BD7", "775588C8850CF244"},
     };
-    SeedKeyRequest req{};
-    req.level = 9;
-    req.sw = "2049022903";
-    CHECK(UnlockEcuProvider(tool("good", "echo 0102030405060708"), "db").computeKey(req).has_value());
-    // Key-looking output from a failed run is not a key.
-    CHECK(!UnlockEcuProvider(tool("bad", "echo 0102030405060708; exit 3"), "db").computeKey(req));
-    // A path that depends on the current folder could run anything.
-    tool("here", "echo 0102030405060708");
-    auto cwd = fs::current_path();
-    fs::current_path(dir);
-    CHECK(!UnlockEcuProvider("./here", "db").computeKey(req));
-    fs::current_path(cwd);
-    auto t0 = std::chrono::steady_clock::now();
-    CHECK(!UnlockEcuProvider(tool("hang", "exec sleep 60"), "db").computeKey(req));
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30));
+    for (const V& v : vectors) {
+        UnlockEcuProvider prov;
+        SeedKeyRequest req{};
+        req.level = v.level;
+        req.sw    = v.sw;
+        auto sb = hexu::fromHex(v.seed);
+        std::copy(sb.begin(), sb.end(), req.seed.begin());
+        auto key = prov.computeKey(req);
+        CHECK(key.has_value());
+        if (key)
+            CHECK(hexu::toHex(std::vector<uint8_t>(key->begin(), key->end()), false) ==
+                  std::string(v.key));
+    }
+    // Auto-detect: an SW not in the embedded table yields no key (not a wrong one).
+    {
+        UnlockEcuProvider prov;
+        SeedKeyRequest req{};
+        req.level = 9;
+        req.sw    = "0000000000";   // not a real IC204 SW
+        CHECK(!prov.computeKey(req).has_value());
+    }
+    // A malformed SW is refused too.
+    {
+        UnlockEcuProvider prov;
+        SeedKeyRequest req{};
+        req.level = 9;
+        req.sw    = "notdigits!";
+        CHECK(!prov.computeKey(req).has_value());
+    }
+    CHECK(ic204::supportedSwCount() > 0);
 }
 
 // ---------------------------------------------------------------- serial link

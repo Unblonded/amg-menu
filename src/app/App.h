@@ -147,9 +147,7 @@ private:
     bool                           rehearsed_ = false;
     std::array<uint8_t, 9>         rehearsedTarget_{};
     std::array<uint8_t, 9>         rehearsedCurrent_{};
-    char                           unlockExe_[512] = {0};    // path to consoleunlockecu
-    char                           unlockDb_[512]  = {0};    // path to UnlockECU db.json
-    bool                           useAutoKey_ = true;       // UnlockECU vs manual paste
+    bool                           useAutoKey_ = true;       // embedded UnlockECU algo vs manual paste
     char                           writeConfirm_[16] = {0};  // must type WRITE
     // The bytes the next confirmed write will put at 0x1D0, and a label for it.
     // Set when opening the confirm dialog: either the selected preset, or the

@@ -163,18 +163,21 @@ No software can make this risk-free. These remain, and they're yours to manage:
 
 ### SecurityAccess key
 
-Writing needs the `27 09` / `27 0D` unlock. The key is **not** computed by this
-app. Two options:
+Writing needs the `27 09` / `27 0D` unlock. Two options:
 
-- **UnlockECU console** — point the app at a built
-  [`consoleunlockecu`](https://github.com/jglim/UnlockECU) and its `db.json`.
-  The app runs it as `consoleunlockecu -d db.json -n IC204_<sw> -l <level>
-  -s <seed>` (via `fork`/`exec`, no shell) and reads the key back. The algorithm
-  stays entirely inside UnlockECU.
+- **Compute automatically (default)** — the IC204 seed→key algorithm from
+  [jglim/UnlockECU](https://github.com/jglim/UnlockECU) is **ported natively and
+  built in**, together with the per-level salts for every IC204 SW in its
+  `db.json` (83 SW part numbers, 332 salt entries). Nothing external is needed:
+  the app picks the right salt automatically from the SW it identified (`22 F121`)
+  and the access level, computes the key in-process, and sends it. SWs not in the
+  embedded table fall back to manual paste, and the write panel says up front
+  whether the connected cluster's SW is covered.
 - **Manual paste** — the app shows the seed; you compute the key yourself and
   paste it back.
 
-Implement `ISeedKeyProvider` if you want a different source.
+The native port is bit-exact against UnlockECU's own IC204 test vectors (checked
+in the safety tests). Implement `ISeedKeyProvider` if you want a different source.
 
 ## Build
 
@@ -219,8 +222,10 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
   byte, or the previous seed's key still on the clipboard, is never sent. While a
   key is being computed or pasted, TesterPresent keeps the session open. Every
   action ends in the default session.
-- The UnlockECU console must be given as a full path: nothing is looked up on the
-  PATH, it can't inherit the link to the car, and it's killed after 15 seconds.
+- The key algorithm is computed in-process from embedded data: no external
+  program is launched and no file is read, so nothing can be substituted on the
+  PATH or inherit the link to the car. It only turns a seed into a key; a wrong
+  key is simply rejected by the cluster over UDS.
 - Late replies can't pass for the current answer: replies must match the request's
   service, session or identifier, must come from the cluster's CAN id, and `0x1D0`
   is only trusted when two reads agree.
@@ -277,7 +282,8 @@ as above: `build/amg-menu.app` can be dragged into Applications.
 ```
 src/transport/  SerialPort, Elm327, OpenPort (+parser), AdapterDetect, ITransport
 src/uds/        UdsClient (10/22/23/27/3E reads + scoped 3D write),
-                SeedKeyProvider, UnlockEcuProvider
+                SeedKeyProvider, UnlockEcuProvider (embedded IC204 key),
+                Ic204KeyAlgo (native port), Ic204SaltTable (embedded salts)
 src/cbf/        CbfFile (read-only identifier extraction)
 src/flow/       Ic204Backup, CodingAnalyzer, Ic204Coding (write), WriteGate,
                 ClusterVariants

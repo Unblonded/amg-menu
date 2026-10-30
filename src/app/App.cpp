@@ -428,12 +428,11 @@ void App::startRehearsal() {
     writegate::State s = writeState(false);
     s.rehearsed = s.armed = true;             // the two things a rehearsal leads to
     if (const char* why = writegate::blocker(s)) { Log::instance().error(why); return; }
-    if (useAutoKey_) {
-        std::error_code ec;
-        if (!fs::is_regular_file(unlockExe_, ec) || !fs::is_regular_file(unlockDb_, ec)) {
-            Log::instance().error("The UnlockECU console or db.json path doesn't point at a file.");
-            return;
-        }
+    if (useAutoKey_ && !ic204::isSupported(identifiedSw_)) {
+        Log::instance().error("The embedded UnlockECU table has no key for SW " +
+                              (identifiedSw_.empty() ? std::string("(none identified)") : identifiedSw_) +
+                              "; switch to manual key entry.");
+        return;
     }
 
     Ic204Coding::Request req;
@@ -482,12 +481,11 @@ void App::startWriteCoding() {
         Log::instance().error(why);
         return;
     }
-    if (useAutoKey_) {
-        std::error_code ec;
-        if (!fs::is_regular_file(unlockExe_, ec) || !fs::is_regular_file(unlockDb_, ec)) {
-            Log::instance().error("The UnlockECU console or db.json path doesn't point at a file.");
-            return;
-        }
+    if (useAutoKey_ && !ic204::isSupported(identifiedSw_)) {
+        Log::instance().error("The embedded UnlockECU table has no key for SW " +
+                              (identifiedSw_.empty() ? std::string("(none identified)") : identifiedSw_) +
+                              "; switch to manual key entry.");
+        return;
     }
 
     Ic204Coding::Request req;
@@ -511,9 +509,8 @@ void App::startWriteCoding() {
 
     // Pick the key source for this write.
     bool autoKey = useAutoKey_;
-    std::string exe = unlockExe_, db = unlockDb_;
     float minVolts = writeMinVolts_;
-    runOnWorker([this, req, autoKey, exe, db, probeTarget, probeValue, minVolts]() mutable {
+    runOnWorker([this, req, autoKey, probeTarget, probeValue, minVolts]() mutable {
         struct Done { std::atomic<bool>& f; ~Done() { f.store(false); } } done{writing_};
         ITransport* t = active_.load();
         if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
@@ -536,7 +533,7 @@ void App::startWriteCoding() {
         }
 
         if (autoKey) {
-            unlockProvider_ = std::make_unique<UnlockEcuProvider>(exe, db);
+            unlockProvider_ = std::make_unique<UnlockEcuProvider>();
             uds_.setSeedKeyProvider(unlockProvider_.get());
         } else {
             uds_.setSeedKeyProvider(provider_.get());   // manual paste
@@ -927,12 +924,19 @@ void App::drawWritePanel() {
     req(idle && original_.has_value(), "original bytes saved (rehearsing saves them)");
 
     ImGui::Dummy(ImVec2(0, 4));
-    ImGui::Checkbox("Use UnlockECU console for the key", &useAutoKey_);
+    ImGui::Checkbox("Compute the key automatically (embedded UnlockECU)", &useAutoKey_);
     if (useAutoKey_) {
-        ImGui::SetNextItemWidth(320);
-        ImGui::InputTextWithHint("##uexe", "path to consoleunlockecu", unlockExe_, sizeof(unlockExe_));
-        ImGui::SetNextItemWidth(320);
-        ImGui::InputTextWithHint("##udb", "path to UnlockECU db.json", unlockDb_, sizeof(unlockDb_));
+        if (identifiedSw_.empty()) {
+            ImGui::TextColored(theme::kMuted,
+                               "Run Identify first; the SW selects the key automatically.");
+        } else if (ic204::isSupported(identifiedSw_)) {
+            ImGui::TextColored(theme::kGood, "SW %s recognised - key computed in-process.",
+                               identifiedSw_.c_str());
+        } else {
+            ImGui::TextColored(theme::kWarn,
+                               "SW %s not in the embedded table - use manual key entry.",
+                               identifiedSw_.c_str());
+        }
     } else {
         ImGui::TextColored(theme::kMuted, "Manual: the seed will be shown; paste the key yourself.");
     }
