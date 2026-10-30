@@ -1,0 +1,56 @@
+#pragma once
+#include "transport/ITransport.h"
+#include "uds/SeedKeyProvider.h"
+#include <vector>
+#include <cstdint>
+#include <string>
+#include <optional>
+
+// UDS (ISO 14229) helper over an ELM327 pipe. Implements only the services this
+// read-only tool needs:
+//   0x10 DiagnosticSessionControl   (enter extended session)
+//   0x22 ReadDataByIdentifier       (SW identification DIDs)
+//   0x23 ReadMemoryByAddress        (EEPROM backup + coding probe)
+//   0x27 SecurityAccess             (seed/key handshake — key via provider)
+//   0x3E TesterPresent              (keep-alive)
+//   0x11 ECUReset                   (available but NOT called by any flow here)
+//
+// There is deliberately no WriteMemoryByAddress (0x3D) / WriteDataByIdentifier
+// here: this build probes and backs up only.
+class UdsClient {
+public:
+    UdsClient() = default;
+    void setTransport(ITransport* t) { t_ = t; }
+    bool hasTransport() const { return t_ != nullptr; }
+
+    struct Response {
+        bool                 ok = false;       // positive response
+        uint8_t              sid = 0;          // responded service id (req|0x40) or 0x7F
+        uint8_t              nrc = 0;          // negative response code if !ok
+        std::vector<uint8_t> data;            // payload after the SID
+        std::string note;
+    };
+
+    void setSeedKeyProvider(ISeedKeyProvider* p) { provider_ = p; }
+
+    // --- services ---
+    bool enterExtendedSession();
+    Response readDataByIdentifier(uint16_t did);
+    // ReadMemoryByAddress using ELM physical addressing: alfid high nibble =
+    // addr length, low nibble = size length. Here 4-byte addr, 1-byte size.
+    Response readMemoryByAddress(uint32_t address, uint8_t length);
+    void     testerPresent();
+
+    // Full SecurityAccess for one level pair (seedSub e.g. 0x09, keySub 0x0A).
+    // Uses the provider to turn the seed into a key. Returns true if unlocked.
+    bool securityAccess(uint8_t seedSub, uint8_t keySub, int providerLevel,
+                        const std::string& sw);
+
+    static std::string nrcName(uint8_t nrc);
+
+private:
+    Response transact(const std::string& hexPdu, int timeoutMs = 2000);
+
+    ITransport*        t_        = nullptr;
+    ISeedKeyProvider*  provider_ = nullptr;
+};

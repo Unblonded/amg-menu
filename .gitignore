@@ -1,0 +1,15 @@
+# build output
+/build/
+/out/
+cmake-build-*/
+
+# backups produced at runtime (never commit a car's EEPROM dump)
+*.bin
+/backups/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.user
+compile_commands.json

@@ -1,0 +1,107 @@
+#include "cbf/CbfFile.h"
+#include "util/Log.h"
+#include <fstream>
+#include <cctype>
+#include <algorithm>
+#include <unordered_set>
+
+static bool isPrintable(uint8_t c) { return c >= 0x20 && c < 0x7F; }
+
+// Extract NUL/terminator-delimited ASCII runs of a minimum length.
+static std::vector<std::string> extractStrings(const std::vector<uint8_t>& buf, size_t minLen) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (uint8_t c : buf) {
+        if (isPrintable(c)) {
+            cur.push_back(static_cast<char>(c));
+        } else {
+            if (cur.size() >= minLen) out.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (cur.size() >= minLen) out.push_back(cur);
+    return out;
+}
+
+// Mercedes SW part numbers are 10 decimal digits (e.g. 2049022903). Pull any
+// 10-digit run out of the extracted strings.
+static std::vector<std::string> extractPartNumbers(const std::vector<std::string>& strings) {
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> out;
+    for (const auto& s : strings) {
+        std::string run;
+        auto flush = [&]() {
+            if (run.size() == 10 && seen.insert(run).second) out.push_back(run);
+            run.clear();
+        };
+        for (char c : s) {
+            if (std::isdigit((unsigned char)c)) {
+                run.push_back(c);
+                if (run.size() > 10) run.erase(run.begin()); // slide window
+            } else {
+                if (run.size() == 10) flush(); else run.clear();
+            }
+        }
+        if (run.size() == 10) flush();
+    }
+    return out;
+}
+
+bool CbfFile::load(const std::string& path) {
+    info_ = Info{};
+    info_.path = path;
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        Log::instance().error("CBF: cannot open " + path);
+        return false;
+    }
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)),
+                              std::istreambuf_iterator<char>());
+    info_.sizeBytes = buf.size();
+    if (buf.empty()) {
+        Log::instance().error("CBF: file is empty.");
+        return false;
+    }
+
+    // Heuristic signature: Caesar CBF files are not a single fixed magic across
+    // versions, but they are sizeable binaries carrying many ECU identifier
+    // strings. We treat "has a plausible .cbf extension or carries CBF/ECU
+    // identifier strings" as good enough for a read-only cross-check.
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c){ return std::tolower(c); });
+    bool extOk = lower.size() > 4 && lower.substr(lower.size() - 4) == ".cbf";
+
+    auto strings = extractStrings(buf, 4);
+    info_.identifiers = extractPartNumbers(strings);
+
+    // Keep a trimmed set of notable strings for the UI (ECU-ish identifiers).
+    for (const auto& s : strings) {
+        std::string up = s;
+        std::transform(up.begin(), up.end(), up.begin(),
+                       [](unsigned char c){ return std::toupper(c); });
+        if (up.find("IC2") != std::string::npos || up.find("KOMBI") != std::string::npos ||
+            up.find("CBF") != std::string::npos || up.find("CL204") != std::string::npos ||
+            up.find("IPC") != std::string::npos) {
+            if (info_.strings.size() < 64) info_.strings.push_back(s);
+            if (info_.cbfName.empty() && (up.find("IC2") != std::string::npos ||
+                                          up.find("KOMBI") != std::string::npos))
+                info_.cbfName = s;
+        }
+    }
+
+    info_.looksLikeCbf = extOk || !info_.identifiers.empty() || !info_.strings.empty();
+    if (info_.cbfName.empty())
+        info_.cbfName = lower.substr(lower.find_last_of('/') + 1);
+
+    Log::instance().good("CBF loaded: " + info_.cbfName + "  (" +
+        std::to_string(info_.sizeBytes) + " bytes, " +
+        std::to_string(info_.identifiers.size()) + " part-number identifiers)");
+    return info_.looksLikeCbf;
+}
+
+bool CbfFile::hasIdentifier(const std::string& sw) const {
+    return std::find(info_.identifiers.begin(), info_.identifiers.end(), sw)
+           != info_.identifiers.end();
+}
