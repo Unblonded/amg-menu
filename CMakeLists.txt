@@ -69,7 +69,12 @@ add_executable(amg-menu MACOSX_BUNDLE
     src/uds/Ic204SaltTable.cpp
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Coding.cpp
+    cmake/amg-menu.icns
 )
+# Copy the app icon into the bundle's Resources folder (Info.plist points at it
+# via CFBundleIconFile). Harmless on non-Apple builds: the file is just ignored.
+set_source_files_properties(cmake/amg-menu.icns PROPERTIES
+    MACOSX_PACKAGE_LOCATION "Resources")
 set_target_properties(amg-menu PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/cmake/Info.plist.in)
 target_include_directories(amg-menu PRIVATE src)
