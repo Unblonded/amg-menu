@@ -13,7 +13,8 @@
 // at 500 kbit/s, installs a receive filter on rxId, and frames requests as
 // "att5 <len> 0\r\n" + raw CAN bytes.
 //
-// Enforces a READ-ONLY service allowlist at the transport boundary: only
+// Always enforces a READ-ONLY service allowlist at the transport boundary
+// (there is no switch to turn it off): only
 // session control (subfn 1/3), ReadDTC/ReadData/ReadMemory, SecurityAccess and
 // TesterPresent are allowed out. Any write service is refused before it reaches
 // the wire — matching this tool's probe-only contract.
@@ -23,7 +24,6 @@ public:
         int  txId     = 0x60A;    // physical request id to the IC204 (direct CAN)
         int  rxId     = 0x481;    // expected response id
         int  canBaud  = 500000;
-        bool readOnly = true;     // enforce the read-only allowlist
     };
 
     bool open(const std::string& device, const Config& cfg);

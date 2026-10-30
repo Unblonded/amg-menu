@@ -42,6 +42,20 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
 ## Safety
 
 - Run the car on a battery charger; a stable supply matters even for reads.
+  The app won't touch the car until you tick the vehicle checklist (stationary,
+  engine off, ignition on, charger connected). On ELM327 it also warns below 12.2 V.
+- Both transports always refuse every non-read service. There is no setting to
+  turn that off, and the raw ELM327 AT-command path is private to the adapter
+  setup code.
+- Pick the right adapter type. The OpenPort bring-up never sends a bare CR,
+  which an ELM327 treats as "repeat last command" (possibly a write left by
+  another app). The ELM327 path refuses any device that doesn't identify as one.
+- SecurityAccess: an all-zero seed (already unlocked) sends no key. After a
+  rejected key, unlock is blocked for 10 minutes so wrong keys can't push the
+  cluster's failed-attempt counter. While you paste a key, TesterPresent keeps the
+  session open. Disconnecting returns the cluster to the default session.
+- Memory reads are confined to the 16 KB EEPROM window, and the backup is read
+  twice and compared before it's saved.
 - The full backup `.bin` is your safety net — keep it off the machine.
 - `.bin` dumps are git-ignored; never commit a vehicle's EEPROM.
 

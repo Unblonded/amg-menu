@@ -2,6 +2,12 @@
 #include "util/Log.h"
 #include "util/Hex.h"
 #include <cstdio>
+#include <chrono>
+
+static long long nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 std::string UdsClient::nrcName(uint8_t nrc) {
     switch (nrc) {
@@ -43,6 +49,11 @@ bool UdsClient::enterExtendedSession() {
     return false;
 }
 
+void UdsClient::enterDefaultSession() {
+    auto r = transact("1001", 1000);
+    if (r.ok && r.sid == 0x50) Log::instance().info("Default session (50 01) — cluster re-locked.");
+}
+
 UdsClient::Response UdsClient::readDataByIdentifier(uint16_t did) {
     char buf[8];
     std::snprintf(buf, sizeof(buf), "22%04X", did);
@@ -69,18 +80,36 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
                               "Register one (or use manual key entry) to unlock reads.");
         return false;
     }
+    long long now = nowMs();
+    if (now < keyLockoutUntilMs_) {
+        long long mins = (keyLockoutUntilMs_ - now + 59999) / 60000;
+        Log::instance().error("SecurityAccess: a key was rejected recently. Unlock is blocked for "
+                              "another " + std::to_string(mins) + " min so the cluster's "
+                              "failed-attempt counter isn't pushed further.");
+        return false;
+    }
     char req[8];
     std::snprintf(req, sizeof(req), "27%02X", seedSub);
     auto sr = transact(req);
-    if (!sr.ok || sr.sid != 0x67 || sr.data.size() < 1 + 8 ||
-        sr.data[0] != seedSub) {
+    if (!sr.ok) {
+        Log::instance().error("SecurityAccess: seed refused (" + sr.note + ")." +
+                              (sr.nrc == 0x37 ? " The cluster wants a delay — wait ~10 min "
+                                                "with ignition on, then retry." : ""));
+        return false;
+    }
+    if (sr.sid != 0x67 || sr.data.size() < 1 + 8 || sr.data[0] != seedSub) {
         Log::instance().error("SecurityAccess: unexpected seed response.");
         return false;
     }
     SeedKeyRequest kr;
     kr.level = providerLevel;
     kr.sw    = sw;
-    for (int i = 0; i < 8; ++i) kr.seed[i] = sr.data[1 + i];
+    bool zeroSeed = true;
+    for (int i = 0; i < 8; ++i) { kr.seed[i] = sr.data[1 + i]; if (kr.seed[i]) zeroSeed = false; }
+    if (zeroSeed) {                       // ISO 14229: level already unlocked
+        Log::instance().good("  seed is all zero — already unlocked, no key sent.");
+        return true;
+    }
     Log::instance().info("  seed = " + hexu::toHex(std::vector<uint8_t>(kr.seed.begin(), kr.seed.end())));
 
     auto key = provider_->computeKey(kr);
@@ -100,5 +129,10 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
         Log::instance().error("  key rejected (7F 27 " +
                               hexu::toHex(std::vector<uint8_t>{kresp.nrc}, false) + " " +
                               nrcName(kresp.nrc) + ").");
+    if (kresp.nrc == 0x35 || kresp.nrc == 0x36) {
+        keyLockoutUntilMs_ = nowMs() + kKeyLockoutMs;
+        Log::instance().warn("  Further unlock attempts are blocked for 10 min. Double-check "
+                             "the key and the level before trying again.");
+    }
     return false;
 }

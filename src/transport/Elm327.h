@@ -20,7 +20,6 @@ public:
         std::string txHeader = "60A";   // physical request CAN id to the IC204
         std::string rxFilter = "481";   // expected response id (set via ATCRA)
         bool        useCanFlowControl = true;
-        bool        readOnly = true;    // enforce the read-only allowlist
     };
 
     bool connect(const std::string& device, int baud, const Config& cfg);
@@ -33,13 +32,17 @@ public:
     // already stripped by the ELM. Empty vector on timeout / adapter error.
     std::vector<uint8_t> request(const std::string& hexPdu, int timeoutMs = 2000) override;
 
-    // Raw AT command helper (returns the textual reply lines joined).
-    std::string at(const std::string& cmd, int timeoutMs = 1500);
-
     const Config& config() const { return cfg_; }
     void setResponseTimeout(int ms) { defaultTimeoutMs_ = ms; }
 
 private:
+    // Raw AT command helper (returns the textual reply lines joined). Private on
+    // purpose: it bypasses the read-only allowlist, so only fixed setup
+    // commands built in this file may go through it.
+    std::string at(const std::string& cmd, int timeoutMs = 1500);
+    // Discard any bytes still arriving from an earlier command so a late reply
+    // can't be taken as the answer to the next one.
+    void drainInput();
     // Read until the ELM prompt '>' or timeout. Returns raw ASCII.
     std::string readUntilPrompt(int timeoutMs);
     // One request/response round trip (no pending handling).

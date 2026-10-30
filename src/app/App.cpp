@@ -6,6 +6,7 @@
 
 #include "imgui.h"
 #include <functional>
+#include <chrono>
 #include <filesystem>
 #include <cstring>
 #include <cstdlib>
@@ -35,6 +36,7 @@ App::~App() {
         kx_.cv.notify_all();
     }
     if (worker_.joinable()) worker_.join();
+    if (connected_.load() && active_) uds_.enterDefaultSession(); // re-lock the cluster
     elm_.disconnect();
     op_.disconnect();
 }
@@ -64,7 +66,15 @@ std::optional<std::array<uint8_t, 8>> App::onKeyRequest(const SeedKeyRequest& re
     kx_.pending   = true;
     kx_.answered  = false;
     kx_.cancelled = false;
-    kx_.cv.wait(lk, [this]{ return kx_.answered || kx_.cancelled; });
+    // Pasting a key takes longer than the cluster's ~5 s session timeout; keep
+    // the diagnostic session alive meanwhile or it drops back to the default
+    // session and the key is refused.
+    while (!kx_.cv.wait_for(lk, std::chrono::seconds(2),
+                            [this]{ return kx_.answered || kx_.cancelled; })) {
+        lk.unlock();
+        uds_.testerPresent();
+        lk.lock();
+    }
     kx_.pending = false;
     if (kx_.cancelled) return std::nullopt;
     return kx_.key;
@@ -82,25 +92,38 @@ bool App::unlockBoth() {
 
 // ---------------------------------------------------------------- actions
 
+bool App::requireChecklist() const {
+    if (vehicleConfirmed_) return true;
+    Log::instance().error("Confirm the vehicle checklist (Actions panel) first.");
+    return false;
+}
+
 void App::startConnect() {
     if (deviceIdx_ < 0 || deviceIdx_ >= (int)devices_.size()) {
         Log::instance().error("Select a serial device first."); return;
     }
     std::string dev = devices_[deviceIdx_];
-    if (transport_ == Transport::OpenPort2) {
+    bool op = transport_ == Transport::OpenPort2;
+    auto tx = hexu::parseCanId(op ? opTx_ : elmTx_);
+    auto rx = hexu::parseCanId(op ? opRx_ : elmRx_);
+    if (!tx || !rx || *tx == *rx) {
+        Log::instance().error("CAN ids must be distinct 3-digit hex values between 001 and 7FF.");
+        return;
+    }
+    if (op) {
         OpenPort::Config cfg;
-        cfg.txId    = (int)std::strtol(opTx_, nullptr, 16);
-        cfg.rxId    = (int)std::strtol(opRx_, nullptr, 16);
+        cfg.txId    = *tx;
+        cfg.rxId    = *rx;
         cfg.canBaud = canBaud_;
-        cfg.readOnly = true; // this build is probe-only
         runOnWorker([this, dev, cfg]() {
             if (op_.open(dev, cfg)) { active_ = &op_; uds_.setTransport(active_); connected_.store(true); }
             else connected_.store(false);
         }, "Connect (OpenPort 2.0)");
     } else {
         Elm327::Config cfg;
-        cfg.txHeader = elmTx_;
-        cfg.rxFilter = elmRx_;
+        char b[8];
+        std::snprintf(b, sizeof(b), "%03X", *tx); cfg.txHeader = b;
+        std::snprintf(b, sizeof(b), "%03X", *rx); cfg.rxFilter = b;
         int baud = baud_;
         runOnWorker([this, dev, cfg, baud]() {
             if (elm_.connect(dev, baud, cfg)) { active_ = &elm_; uds_.setTransport(active_); connected_.store(true); }
@@ -111,7 +134,7 @@ void App::startConnect() {
 
 void App::startDisconnect() {
     runOnWorker([this]() {
-        if (active_) active_->disconnect();
+        if (active_) { uds_.enterDefaultSession(); active_->disconnect(); }
         active_ = nullptr; uds_.setTransport(nullptr);
         connected_.store(false);
     }, "Disconnect");
@@ -119,6 +142,7 @@ void App::startDisconnect() {
 
 void App::startIdentify() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
     runOnWorker([this]() {
         uds_.enterExtendedSession();
         // SW0 identification: try the primary DID then a short fallback set.
@@ -150,6 +174,7 @@ void App::startIdentify() {
 
 void App::startBackup() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
     runOnWorker([this]() {
         if (!unlockBoth()) return;
         Ic204Backup io(uds_);
@@ -167,6 +192,7 @@ void App::startBackup() {
 
 void App::startProbe() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
     std::string target = variants::table()[targetIdx_].label;
     runOnWorker([this, target]() {
         if (!unlockBoth()) return;
@@ -262,7 +288,7 @@ void App::drawConnectionPanel() {
     } else {
         if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
         ImGui::SameLine();
-        ImGui::BeginDisabled(busy());
+        ImGui::BeginDisabled(busy() || !vehicleConfirmed_);
         if (ImGui::Button("Identify SW", ImVec2(120, 0))) startIdentify();
         ImGui::EndDisabled();
     }
@@ -296,7 +322,11 @@ void App::drawCbfPanel() {
 
 void App::drawActionsPanel() {
     sectionTitle("Actions  (read-only)");
-    ImGui::BeginDisabled(busy() || !connected_.load());
+    ImGui::BeginDisabled(busy());
+    ImGui::Checkbox("Vehicle stationary, engine off, ignition on,\n"
+                    "battery charger connected", &vehicleConfirmed_);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(busy() || !connected_.load() || !vehicleConfirmed_);
     if (ImGui::Button("Full EEPROM backup", ImVec2(180, 34))) startBackup();
     ImGui::SameLine();
     if (ImGui::Button("Probe coding 0x1D0", ImVec2(180, 34))) startProbe();

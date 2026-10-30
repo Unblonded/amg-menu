@@ -24,15 +24,18 @@ bool OpenPort::open(const std::string& device, const Config& cfg) {
     channelOpen_ = false;
     if (!port_.open(device, 115200)) return false;
 
-    Log::instance().info("OpenPort: bringing up link (read-only=" +
-                         std::string(cfg_.readOnly ? "yes" : "no") + ")…");
-    port_.write("\r\n\r\n");
+    Log::instance().info("OpenPort: bringing up link (read-only)…");
+    // Flush any half-typed line in the adapter with a harmless command. Never
+    // send a bare CR here: if the selected port is actually an ELM327, a bare CR
+    // repeats its last command, which could be a write left by another app.
+    port_.write("ati\r\n");
     sleepMs(50);
     drainRaw();
 
     std::string ver = command("ati", "ari");
     if (ver.empty()) {
-        Log::instance().error("OpenPort did not answer 'ati' — is this an OpenPort 2.0?");
+        Log::instance().error("OpenPort did not answer 'ati' — is this an OpenPort 2.0? "
+                              "(For an ELM327, choose ELM327 as the adapter.)");
         port_.close();
         return false;
     }
@@ -288,7 +291,7 @@ std::vector<uint8_t> OpenPort::request(const std::string& hexPdu, int timeoutMs)
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
 
-    if (cfg_.readOnly && !isAllowedReadOnly(pdu)) {
+    if (!isAllowedReadOnly(pdu)) {
         char b[96];
         std::snprintf(b, sizeof(b),
                       "OpenPort read-only: SID 0x%02X refused at transport (not sent).", pdu[0]);

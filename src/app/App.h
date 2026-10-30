@@ -45,6 +45,7 @@ private:
     void startBackup();
     void startProbe();
     void startDisconnect();
+    bool requireChecklist() const;
     bool unlockBoth(); // helper run inside worker
 
     void runOnWorker(std::function<void()> fn, const char* name);
@@ -76,6 +77,7 @@ private:
 
     // ---- state ----
     std::atomic<bool>              connected_{false};
+    bool                           vehicleConfirmed_ = false; // operator safety checklist
     std::string                    identifiedSw_;
     CbfFile                        cbf_;
     char                           cbfPath_[512] = {0};

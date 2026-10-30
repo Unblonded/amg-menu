@@ -43,6 +43,8 @@ public:
                                 const std::string& swTag);
 
 private:
+    // Every read goes through here: refuses anything outside the 16 KB window.
+    UdsClient::Response readMem(uint32_t offset, int length);
     std::vector<uint8_t> readBlockWithFallback(uint32_t offset, int want);
     UdsClient& uds_;
 };

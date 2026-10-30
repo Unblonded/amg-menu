@@ -49,4 +49,19 @@ inline std::vector<uint8_t> fromHex(const std::string& in) {
     return out;
 }
 
+// Parse an 11-bit CAN id typed by the operator ("60A"). Rejects empty/garbage
+// text and anything outside 0x001..0x7FF, so a typo can't put frames on the bus
+// with id 0x000 (the highest-priority id) or an id the adapter would truncate.
+inline std::optional<int> parseCanId(const std::string& in) {
+    if (in.empty() || in.size() > 3) return std::nullopt;
+    int v = 0;
+    for (char c : in) {
+        auto n = fromNib(c);
+        if (!n) return std::nullopt;
+        v = (v << 4) | *n;
+    }
+    if (v < 0x001 || v > 0x7FF) return std::nullopt;
+    return v;
+}
+
 } // namespace hexu

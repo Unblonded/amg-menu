@@ -35,6 +35,8 @@ public:
 
     // --- services ---
     bool enterExtendedSession();
+    // Back to the default session; the cluster re-locks SecurityAccess.
+    void enterDefaultSession();
     Response readDataByIdentifier(uint16_t did);
     // ReadMemoryByAddress using ELM physical addressing: alfid high nibble =
     // addr length, low nibble = size length. Here 4-byte addr, 1-byte size.
@@ -43,6 +45,9 @@ public:
 
     // Full SecurityAccess for one level pair (seedSub e.g. 0x09, keySub 0x0A).
     // Uses the provider to turn the seed into a key. Returns true if unlocked.
+    // An all-zero seed means "already unlocked": no key is sent. After a rejected
+    // key, further attempts are refused for kKeyLockoutMs so repeated wrong keys
+    // can't run up the cluster's failed-attempt counter.
     bool securityAccess(uint8_t seedSub, uint8_t keySub, int providerLevel,
                         const std::string& sw);
 
@@ -51,6 +56,9 @@ public:
 private:
     Response transact(const std::string& hexPdu, int timeoutMs = 2000);
 
+    static constexpr long long kKeyLockoutMs = 10 * 60 * 1000;
+
     ITransport*        t_        = nullptr;
     ISeedKeyProvider*  provider_ = nullptr;
+    long long          keyLockoutUntilMs_ = 0;
 };

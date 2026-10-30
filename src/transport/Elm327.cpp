@@ -6,6 +6,7 @@
 #include <cctype>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 static void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
@@ -25,8 +26,17 @@ std::string Elm327::readUntilPrompt(int timeoutMs) {
     return acc;
 }
 
+void Elm327::drainInput() {
+    std::vector<uint8_t> tmp;
+    for (int i = 0; i < 50; ++i) {          // bounded: at most ~50 short reads
+        tmp.clear();
+        if (port_.read(tmp, 0) <= 0) break;
+    }
+}
+
 std::string Elm327::at(const std::string& cmd, int timeoutMs) {
     if (!port_.isOpen()) return {};
+    drainInput();
     std::string line = cmd + "\r";
     port_.write(line);
     Log::instance().tx("AT> " + cmd);
@@ -46,8 +56,16 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
     if (!port_.open(device, baud)) return false;
 
     // Standard ELM327 bring-up for an 11-bit 500k chassis-CAN diagnostic link.
+    // ATZ first: it also clears the adapter's "last command", which a bare CR
+    // would otherwise repeat.
     at("ATZ", 2500);          // reset
     at("ATE0");               // echo off
+    std::string v = at("ATI");
+    if (v.find("ELM") == std::string::npos && v.find("OBD") == std::string::npos) {
+        Log::instance().error("Adapter did not identify as an ELM327 — not continuing.");
+        port_.close();
+        return false;
+    }
     at("ATL0");               // linefeeds off
     at("ATS0");               // spaces off
     at("ATH1");               // headers on (so we can see source ids)
@@ -63,12 +81,17 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
         at("ATFCSD300000");
         at("ATFCSM1");
     }
-    std::string v = at("ATI");
-    if (v.find("ELM") == std::string::npos && v.find("OBD") == std::string::npos) {
-        Log::instance().warn("Adapter did not identify as ELM327 — continuing anyway.");
-    } else {
-        Log::instance().good("ELM327 adapter online.");
+    // Supply voltage at the OBD port (pin 16). Reads don't change the cluster,
+    // but a sagging battery can reset ECUs mid-session.
+    std::string rv = at("ATRV");
+    auto digit = rv.find_first_of("0123456789");
+    double volts = digit != std::string::npos ? std::atof(rv.c_str() + digit) : 0.0;
+    if (volts > 1.0 && volts < 12.2) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "Battery at %.1f V — connect a charger before reading.", volts);
+        Log::instance().warn(b);
     }
+    Log::instance().good("ELM327 adapter online.");
     return true;
 }
 
@@ -134,7 +157,7 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
     if (!port_.isOpen()) return {};
     auto pdu = hexu::fromHex(hexPdu);
     if (pdu.empty()) return {};
-    if (cfg_.readOnly && !isAllowedReadOnly(pdu)) {
+    if (!isAllowedReadOnly(pdu)) {
         char b[96];
         std::snprintf(b, sizeof(b),
                       "ELM327 read-only: SID 0x%02X refused at transport (not sent).", pdu[0]);
@@ -167,6 +190,7 @@ std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
 }
 
 std::vector<uint8_t> Elm327::exchange(const std::string& hexPdu, int timeoutMs) {
+    drainInput();
     std::string line = hexPdu + "\r";
     port_.write(line);
     Log::instance().tx("UDS> " + hexPdu);

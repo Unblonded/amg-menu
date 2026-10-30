@@ -6,8 +6,20 @@
 #include <cstdio>
 #include <algorithm>
 
+UdsClient::Response Ic204Backup::readMem(uint32_t offset, int length) {
+    if (length < 1 || length > 255 || offset + (uint32_t)length > (uint32_t)kEepromSize) {
+        char b[80];
+        std::snprintf(b, sizeof(b), "Refusing read outside EEPROM window (0x%04X, %d bytes).",
+                      offset, length);
+        Log::instance().error(b);
+        UdsClient::Response r; r.note = "out of window";
+        return r;
+    }
+    return uds_.readMemoryByAddress(kBase + offset, static_cast<uint8_t>(length));
+}
+
 bool Ic204Backup::verifySignature() {
-    auto r = uds_.readMemoryByAddress(kBase + kSigOffset, 16);
+    auto r = readMem(kSigOffset, 16);
     if (!r.ok || r.data.size() < 16) {
         Log::instance().warn("Signature read at 0x01C0 failed.");
         return false;
@@ -20,14 +32,14 @@ bool Ic204Backup::verifySignature() {
 }
 
 std::vector<uint8_t> Ic204Backup::readBytes(uint32_t offset, uint8_t length) {
-    auto r = uds_.readMemoryByAddress(kBase + offset, length);
+    auto r = readMem(offset, length);
     if (!r.ok) return {};
     return r.data;
 }
 
 int Ic204Backup::probeBlockSize() {
     for (int sz : {240, 128, 64, 32, 16}) {
-        auto r = uds_.readMemoryByAddress(kBase + 0, static_cast<uint8_t>(sz));
+        auto r = readMem(0, sz);
         if (r.ok && r.data.size() >= static_cast<size_t>(sz)) {
             Log::instance().info("  block size " + std::to_string(sz) + " bytes OK.");
             return sz;
@@ -46,7 +58,7 @@ std::vector<uint8_t> Ic204Backup::readBlockWithFallback(uint32_t offset, int wan
         bool advanced = false;
         for (int sz : {remain, 16, 8, 4, 2, 1}) {
             if (sz < 1 || sz > remain) continue;
-            auto r = uds_.readMemoryByAddress(kBase + offset + got, static_cast<uint8_t>(sz));
+            auto r = readMem(offset + got, sz);
             if (r.ok && r.data.size() >= static_cast<size_t>(sz)) {
                 out.insert(out.end(), r.data.begin(), r.data.begin() + sz);
                 got += sz;
