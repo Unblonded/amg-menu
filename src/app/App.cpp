@@ -1,5 +1,6 @@
 #include "app/App.h"
 #include "ui/Theme.h"
+#include "ui/FileDialog.h"
 #include "flow/ClusterVariants.h"
 #include "util/Log.h"
 #include "util/Hex.h"
@@ -363,6 +364,13 @@ void App::drawCbfPanel() {
     ImGui::InputTextWithHint("##cbf", "path to .cbf", cbfPath_, sizeof(cbfPath_));
     ImGui::SameLine();
     ImGui::BeginDisabled(busy());
+    if (ImGui::Button("Browse…")) {
+        if (auto path = filedialog::openFile("Choose a CBF description file", "cbf")) {
+            std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", path->c_str());
+            cbf_.load(cbfPath_);
+        }
+    }
+    ImGui::SameLine();
     if (ImGui::Button("Load CBF")) { if (cbfPath_[0]) cbf_.load(cbfPath_); }
     ImGui::EndDisabled();
 

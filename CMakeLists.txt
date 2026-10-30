@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(amg_menu LANGUAGES CXX)
+if(APPLE)
+    enable_language(OBJCXX)   # FileDialog_mac.mm (NSOpenPanel)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +67,13 @@ add_executable(amg-menu
 target_include_directories(amg-menu PRIVATE src)
 target_link_libraries(amg-menu PRIVATE imgui OpenGL::GL)
 target_compile_definitions(amg-menu PRIVATE GL_SILENCE_DEPRECATION)
+
+# native open-file dialog (NSOpenPanel on macOS, zenity/kdialog elsewhere)
+if(APPLE)
+    target_sources(amg-menu PRIVATE src/ui/FileDialog_mac.mm)
+else()
+    target_sources(amg-menu PRIVATE src/ui/FileDialog.cpp)
+endif()
 
 if(APPLE)
     target_link_libraries(amg-menu PRIVATE
