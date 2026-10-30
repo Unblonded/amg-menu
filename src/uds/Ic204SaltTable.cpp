@@ -1,5 +1,7 @@
 #include "uds/Ic204KeyAlgo.h"
 
+#include <cstring>
+
 // Embedded IC204 per-level salts, generated from jglim/UnlockECU db.json
 // (every entry with Provider "IC204"). 83 SW part numbers, 332 (SW, level)
 // pairs at UDS access levels 1, 3, 9 and 13. This is the only data the IC204
@@ -343,12 +345,23 @@ const Row kRows[] = {
     {"2189028400", 13, {0x6B,0x93,0xC1,0x20,0x28,0xED,0x17,0x08}},
 };
 constexpr std::size_t kRowCount = sizeof(kRows) / sizeof(kRows[0]);
-constexpr std::size_t kSwCount = 83;
+
+// First index i with kRows[i].sw >= sw, exploiting the table's (sw, level) sort.
+// Each SW's rows form a contiguous block, so this locates it in log time.
+std::size_t lowerBoundSw(const std::string& sw) {
+    std::size_t lo = 0, hi = kRowCount;
+    while (lo < hi) {
+        std::size_t mid = lo + (hi - lo) / 2;
+        if (sw.compare(kRows[mid].sw) > 0) lo = mid + 1;
+        else                               hi = mid;
+    }
+    return lo;
+}
 }  // namespace
 
 std::optional<std::array<uint8_t, 8>> findSalt(const std::string& sw, int udsLevel) {
-    for (std::size_t i = 0; i < kRowCount; i++) {
-        if (kRows[i].level == udsLevel && sw == kRows[i].sw) {
+    for (std::size_t i = lowerBoundSw(sw); i < kRowCount && sw == kRows[i].sw; i++) {
+        if (kRows[i].level == udsLevel) {
             std::array<uint8_t, 8> out{};
             for (int b = 0; b < 8; b++) out[b] = kRows[i].salt[b];
             return out;
@@ -358,11 +371,19 @@ std::optional<std::array<uint8_t, 8>> findSalt(const std::string& sw, int udsLev
 }
 
 bool isSupported(const std::string& sw) {
-    for (std::size_t i = 0; i < kRowCount; i++)
-        if (sw == kRows[i].sw) return true;
-    return false;
+    std::size_t i = lowerBoundSw(sw);
+    return i < kRowCount && sw == kRows[i].sw;
 }
 
-std::size_t supportedSwCount() { return kSwCount; }
+// Derived from the table (counting adjacent-distinct SWs on the sorted rows) so
+// it can never drift from the embedded data the way a hand-written count would.
+std::size_t supportedSwCount() {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < kRowCount; i++)
+        if (i == 0 || std::strcmp(kRows[i].sw, kRows[i - 1].sw) != 0) ++n;
+    return n;
+}
+
+std::size_t saltEntryCount() { return kRowCount; }
 
 }  // namespace ic204

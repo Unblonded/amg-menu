@@ -76,6 +76,7 @@ private:
     writegate::State writeState(bool restore) const;
     std::string readSwId();    // worker: the 10-digit SW, or "" if none answers
     bool unlockBoth(); // helper run inside worker
+    void refreshAutoKeyCoverage(); // recompute autoKeyCovered_ from identifiedSw_
     // Worker: extended session + signature check. Reads need no SecurityAccess;
     // only if the cluster refuses with 7F 23 33 does this fall back to unlocking.
     bool openForReads(Ic204Backup& io);
@@ -120,6 +121,10 @@ private:
     long long                      vehicleConfirmedAt_ = 0;
     std::atomic<bool>              linkLost_{false};   // adapter gone while "connected"
     std::string                    identifiedSw_;
+    // Can the embedded IC204 table auto-key this SW? True only when it has salts
+    // for every level the write actually unlocks (9 and 13), not just any level.
+    // Cached when identifiedSw_ changes so the UI needn't rescan the table.
+    bool                           autoKeyCovered_ = false;
     CbfFile                        cbf_;
     char                           cbfPath_[512] = {0};
     std::string                    lastBackupPath_;

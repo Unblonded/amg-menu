@@ -936,7 +936,19 @@ static void testUnlockTool() {
         req.sw    = "notdigits!";
         CHECK(!prov.computeKey(req).has_value());
     }
-    CHECK(ic204::supportedSwCount() > 0);
+    // Pin the embedded table's advertised size so a regeneration that drops,
+    // duplicates or mis-levels rows is caught here, not in the field. The counts
+    // are derived from the data, so these also guard supportedSwCount() itself.
+    CHECK(ic204::supportedSwCount() == 83);
+    CHECK(ic204::saltEntryCount() == 332);
+    CHECK(ic204::saltEntryCount() == 4 * ic204::supportedSwCount());
+    // Every SW the write touches must carry all four levels, or the write would
+    // open some levels and stall on a missing one. Check it on the sampled SWs.
+    for (const char* sw : {"2049022600", "2049022903", "2049028902", "2129026108"}) {
+        CHECK(ic204::isSupported(sw));
+        for (int level : {1, 3, 9, 13})
+            CHECK(ic204::findSalt(sw, level).has_value());
+    }
 }
 
 // ---------------------------------------------------------------- serial link

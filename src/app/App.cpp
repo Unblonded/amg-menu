@@ -135,6 +135,16 @@ bool App::unlockBoth() {
     return true;
 }
 
+void App::refreshAutoKeyCoverage() {
+    // Auto-key needs a salt for every level unlockBoth() actually opens (9 and
+    // 13). A SW present for only some levels can't be auto-keyed, so checking
+    // mere presence (ic204::isSupported) would let a write start and then fail
+    // mid-unlock. Computed here, not per frame, since identifiedSw_ rarely changes.
+    autoKeyCovered_ = !identifiedSw_.empty() &&
+                      ic204::findSalt(identifiedSw_, 9).has_value() &&
+                      ic204::findSalt(identifiedSw_, 13).has_value();
+}
+
 bool App::openForReads(Ic204Backup& io) {
     float v = batteryV_.load();
     if (v >= 5.0f && v < 12.2f) {
@@ -194,6 +204,7 @@ void App::resetConnectionState() {
     original_.reset();
     linkLost_.store(false);
     identifiedSw_.clear();
+    refreshAutoKeyCoverage();
     lastBackupPath_.clear();
     lastCodingBackupPath_.clear();
     lastDump_.clear();
@@ -343,6 +354,7 @@ void App::startIdentify() {
         Relock relock{uds_};
         uds_.enterExtendedSession();
         identifiedSw_ = readSwId();
+        refreshAutoKeyCoverage();
         if (identifiedSw_.empty()) {
             Log::instance().warn("Could not identify a 10-digit SW0 from the usual DIDs.");
             return;
@@ -428,7 +440,7 @@ void App::startRehearsal() {
     writegate::State s = writeState(false);
     s.rehearsed = s.armed = true;             // the two things a rehearsal leads to
     if (const char* why = writegate::blocker(s)) { Log::instance().error(why); return; }
-    if (useAutoKey_ && !ic204::isSupported(identifiedSw_)) {
+    if (useAutoKey_ && !autoKeyCovered_) {
         Log::instance().error("The embedded UnlockECU table has no key for SW " +
                               (identifiedSw_.empty() ? std::string("(none identified)") : identifiedSw_) +
                               "; switch to manual key entry.");
@@ -481,7 +493,7 @@ void App::startWriteCoding() {
         Log::instance().error(why);
         return;
     }
-    if (useAutoKey_ && !ic204::isSupported(identifiedSw_)) {
+    if (useAutoKey_ && !autoKeyCovered_) {
         Log::instance().error("The embedded UnlockECU table has no key for SW " +
                               (identifiedSw_.empty() ? std::string("(none identified)") : identifiedSw_) +
                               "; switch to manual key entry.");
@@ -929,12 +941,12 @@ void App::drawWritePanel() {
         if (identifiedSw_.empty()) {
             ImGui::TextColored(theme::kMuted,
                                "Run Identify first; the SW selects the key automatically.");
-        } else if (ic204::isSupported(identifiedSw_)) {
+        } else if (autoKeyCovered_) {
             ImGui::TextColored(theme::kGood, "SW %s recognised - key computed in-process.",
                                identifiedSw_.c_str());
         } else {
             ImGui::TextColored(theme::kWarn,
-                               "SW %s not in the embedded table - use manual key entry.",
+                               "SW %s not covered by the embedded table - use manual key entry.",
                                identifiedSw_.c_str());
         }
     } else {

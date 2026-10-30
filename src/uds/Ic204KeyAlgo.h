@@ -30,4 +30,7 @@ bool isSupported(const std::string& sw);
 // Number of distinct SW part numbers the embedded table covers.
 std::size_t supportedSwCount();
 
+// Total number of (SW, level) salt entries in the embedded table.
+std::size_t saltEntryCount();
+
 }  // namespace ic204
