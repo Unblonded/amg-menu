@@ -92,6 +92,18 @@ bool App::unlockBoth() {
     return true;
 }
 
+bool App::openForReads(Ic204Backup& io) {
+    uds_.enterExtendedSession();
+    if (io.verifySignature()) return true;
+    if (io.lastNrc() != 0x33) {
+        Log::instance().error("Signature check at 0x01C0 failed — stopped.");
+        return false;
+    }
+    Log::instance().warn("Cluster refused the read without SecurityAccess (7F 23 33) — "
+                         "falling back to unlock.");
+    return unlockBoth() && io.verifySignature();
+}
+
 // ---------------------------------------------------------------- actions
 
 bool App::requireChecklist() const {
@@ -203,8 +215,8 @@ void App::startBackup() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
     runOnWorker([this]() {
-        if (!unlockBoth()) return;
         Ic204Backup io(uds_);
+        if (!openForReads(io)) return;
         progDone_.store(0); progTotal_.store(Ic204Backup::kEepromSize);
         auto dump = io.fullRead(
             [this](int d, int t){ progDone_.store(d); progTotal_.store(t); },
@@ -222,9 +234,8 @@ void App::startProbe() {
     if (!requireChecklist()) return;
     std::string target = variants::table()[targetIdx_].label;
     runOnWorker([this, target]() {
-        if (!unlockBoth()) return;
         Ic204Backup io(uds_);
-        if (!io.verifySignature()) { Log::instance().error("Signature check failed — probe stopped."); return; }
+        if (!openForReads(io)) return;
         CodingAnalyzer an(io);
         coding_ = an.probe(target);
     }, "Probe coding (0x1D0)");
@@ -253,7 +264,7 @@ void App::drawHeaderBar() {
     else                   ImGui::TextColored(theme::kMuted, "○ offline");
     ImGui::Dummy(ImVec2(0, 2));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
-    ImGui::TextWrapped("Read-only build: identifies, unlocks, backs up the full 16 KB EEPROM "
+    ImGui::TextWrapped("Read-only build: identifies, backs up the full 16 KB EEPROM "
                        "and probes 0x1D0. It never writes to the cluster.");
     ImGui::PopStyleColor();
     ImGui::Separator();

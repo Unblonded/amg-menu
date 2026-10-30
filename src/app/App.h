@@ -18,11 +18,12 @@
 #include <memory>
 
 // The application: owns device state and draws the ImGui panels. Long-running
-// car operations run on a single worker thread; the manual seed/key handoff is
-// marshalled back to the UI thread through KeyExchange.
+// car operations run on a single worker thread; the manual seed/key handoff
+// (only used if a cluster refuses reads without it) is marshalled back to the UI
+// thread through KeyExchange.
 //
-// Everything this app does on the vehicle is READ-ONLY: identify, unlock,
-// read/back-up EEPROM, and probe the coding window. No write service is wired.
+// Everything this app does on the vehicle is READ-ONLY: identify, read/back-up
+// EEPROM, and probe the coding window. No write service is wired.
 class App {
 public:
     App();
@@ -50,6 +51,9 @@ private:
     void applyDetect();   // UI thread: copy the worker's detection into the settings
     bool requireChecklist() const;
     bool unlockBoth(); // helper run inside worker
+    // Worker: extended session + signature check. Reads need no SecurityAccess;
+    // only if the cluster refuses with 7F 23 33 does this fall back to unlocking.
+    bool openForReads(Ic204Backup& io);
 
     void runOnWorker(std::function<void()> fn, const char* name);
     bool busy() const { return busy_.load(); }

@@ -25,9 +25,11 @@ transports (OpenPort and ELM327) additionally refuse any non-read service at the
   table of known display presets, and log exactly which byte offsets differ from
   a chosen target (e.g. `COLOR_3POT_AIR`).
 
-Security unlock (`27 09` / `27 0D`) is required by the cluster before memory
-reads. The **key is not computed by this app** — when the ECU returns a seed, the
-UI shows it and waits for you to paste the 8-byte key from your own licensed key
+Memory reads need **no security unlock**: backup and probe read straight away,
+so no seed is requested and no key is ever sent. Only if a cluster refuses a
+read with `7F 23 33` (securityAccessDenied) does the app fall back to the
+`27 09` / `27 0D` unlock. The key is not computed by this app: the UI shows
+the seed and waits for you to paste the 8-byte key from your own licensed key
 tool. Implement `ISeedKeyProvider` if you want to automate that step.
 
 ## Build
@@ -55,7 +57,7 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
 - Pick the right adapter type. The OpenPort bring-up never sends a bare CR,
   which an ELM327 treats as "repeat last command" (possibly a write left by
   another app). The ELM327 path refuses any device that doesn't identify as one.
-- SecurityAccess: an all-zero seed (already unlocked) sends no key. After a
+- SecurityAccess (fallback only, see above): an all-zero seed (already unlocked) sends no key. After a
   rejected key, unlock is blocked for 10 minutes so wrong keys can't push the
   cluster's failed-attempt counter. While you paste a key, TesterPresent keeps the
   session open. Disconnecting returns the cluster to the default session.

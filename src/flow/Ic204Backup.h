@@ -29,6 +29,10 @@ public:
     // Probe the largest block size the ECU will serve (240..16).
     int probeBlockSize();
 
+    // Negative response code of the most recent read (0 if it succeeded or
+    // there was no answer). 0x33 = securityAccessDenied.
+    uint8_t lastNrc() const { return lastNrc_; }
+
     // Full 16 KB dump, read twice and compared. `progress(done,total)` is called
     // as it advances; `cancel` is polled to allow the UI to stop. Returns the full
     // buffer, or empty if aborted/failed/mismatched. Periodically sends
@@ -47,4 +51,5 @@ private:
     UdsClient::Response readMem(uint32_t offset, int length);
     std::vector<uint8_t> readBlockWithFallback(uint32_t offset, int want);
     UdsClient& uds_;
+    uint8_t    lastNrc_ = 0;
 };

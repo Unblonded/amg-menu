@@ -15,7 +15,9 @@ UdsClient::Response Ic204Backup::readMem(uint32_t offset, int length) {
         UdsClient::Response r; r.note = "out of window";
         return r;
     }
-    return uds_.readMemoryByAddress(kBase + offset, static_cast<uint8_t>(length));
+    auto r = uds_.readMemoryByAddress(kBase + offset, static_cast<uint8_t>(length));
+    lastNrc_ = r.ok ? 0 : r.nrc;
+    return r;
 }
 
 bool Ic204Backup::verifySignature() {
