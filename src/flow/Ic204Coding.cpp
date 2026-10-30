@@ -89,6 +89,35 @@ Ic204Coding::Result Ic204Coding::finish(Result r, Result::Status status,
     return r;
 }
 
+Ic204Coding::Result Ic204Coding::restartCluster(Result r, const std::string& verified,
+                                                const Request& req) {
+    using S = Result::Status;
+    const std::string manual = " Turn the ignition off, lock the car and let it sleep to apply it.";
+    std::string stop = req.interlock ? req.interlock() : std::string();
+    if (!stop.empty())
+        return finish(r, S::Ok, verified + " Restart skipped: " + stop + manual, req);
+
+    journal(req.dir, "restart: sending 11 01");
+    Log::instance().info("  restarting the cluster (11 01)...");
+    auto reset = uds_.ecuHardReset();
+    if (!reset.ok && reset.nrc)
+        return finish(r, S::Ok, verified + " The cluster refused the restart (" + reset.note + ")." +
+                                manual, req);
+    r.resetSent = true;
+
+    sleepMs(req.restartWaitMs);
+    auto back = readStable(kPostResetReads, req.settleMs);
+    if (!back)
+        return finish(r, S::Ok, verified + " Restart sent, but the cluster hasn't answered yet: "
+                                "probe again to confirm.", req);
+    r.after = *back;
+    if (r.after != req.target)
+        return finish(r, S::LostAfterRestart,
+                      "0x1D0 CHANGED ACROSS THE RESTART: it now reads " + hex9(r.after) +
+                      ". Old bytes are in " + r.oldBytesPath + ".", req);
+    return finish(r, S::Ok, verified + " Cluster restarted and still reads the new bytes.", req);
+}
+
 Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
     using S = Result::Status;
     Result r;
@@ -184,8 +213,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
                           "0x1D0 verified, but the bytes around it " +
                           std::string(nearAfter ? "changed" : "could not be re-read") +
                           ". Compare against your full backup before driving.", req);
-        return finish(r, S::Ok, "Write verified: 0x1D0 now " + hex9(r.after) +
-                                ". Cycle the ignition to apply it.", req);
+        return restartCluster(r, "Write verified: 0x1D0 now " + hex9(r.after) + ".", req);
     }
 
     if (r.after == r.before)

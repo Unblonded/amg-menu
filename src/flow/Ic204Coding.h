@@ -27,7 +27,9 @@
 //  10. if the bytes are wrong, write the old bytes back and verify the restore.
 //      If they can't be read at all, write nothing more: a blind write can only
 //      add to what is already unknown.
-//  11. check the neighbouring bytes were left alone, and journal the outcome.
+//  11. check the neighbouring bytes were left alone, and journal the outcome,
+//  12. only if all of that verified, restart the cluster (11 01) so it takes up
+//      the new bytes, then read them again to prove they survived the restart.
 //
 // A rehearsal (Request::dryRun) runs steps 1-7 for real and stops there, so a
 // cluster or setup that would make the write fail shows up with nothing at stake.
@@ -53,6 +55,7 @@ public:
         // Called immediately before the write. Non-empty = the reason to stop.
         std::function<std::string()> interlock;
         int         settleMs = 300;                // wait between read-back attempts
+        int         restartWaitMs = 3000;          // cluster boot time after 11 01
         bool        dryRun   = false;              // stop before sending anything
     };
 
@@ -73,11 +76,13 @@ public:
             VerifyFailedNotRestored,  // read-back wrong AND restore failed -> keep power on
             VerifyUnknown,            // write sent, bytes can't be read -> state unknown
             NeighboursChanged,        // target verified, but bytes nearby changed
+            LostAfterRestart,         // verified, but the restart brought other bytes back
         };
         Status                 status = Status::AbortedSignature;
         std::array<uint8_t, 9> before{};       // bytes read before the write
         std::array<uint8_t, 9> after{};        // read-back after the write
         std::string            oldBytesPath;   // where the pre-write bytes were saved
+        bool                   resetSent = false; // 11 01 went out
         std::string            message;
         bool ok() const {
             return status == Status::Ok || status == Status::NothingToDo ||
@@ -103,11 +108,15 @@ public:
 private:
     static constexpr int kPreWriteReads  = 4;
     static constexpr int kPostWriteReads = 12;   // ~3 s at the default settle time
+    static constexpr int kPostResetReads = 8;    // each can wait out a timeout while it boots
     static constexpr int kRestoreTries   = 2;    // matches ITransport::kWriteBudget - 1
 
     // The bytes around the window: 0x1C0-0x1CF and 0x1D9-0x1DF.
     std::optional<std::vector<uint8_t>> readNeighbours();
     Result finish(Result r, Result::Status status, const std::string& message, const Request& req);
+    // The last step of a fully verified write. Failing to restart isn't a failed
+    // write, so only bytes that change across the restart make this not Ok.
+    Result restartCluster(Result r, const std::string& verified, const Request& req);
 
     UdsClient&   uds_;
     Ic204Backup& io_;

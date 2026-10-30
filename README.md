@@ -95,13 +95,22 @@ before anything is sent:
   mean nothing changed, and an acknowledgement doesn't mean it worked. Unless the
   cluster flatly refused, the old bytes are watched for a few seconds more, in
   case the write is still going in.
+- Once the bytes are verified and the bytes around them are unchanged, the cluster
+  is restarted (`11 01`) so it takes up the change, and `0x1D0` is read again to
+  prove it survived. The gauges may drop out for a moment. This happens only after
+  a verified write or restore, is never retried, and the battery and Cancel are
+  checked first. `11 01` is refused at the wire at any other time, and every other
+  reset always.
 - The app won't quit until the write has finished.
 
 **Outcomes:**
 
 | You see | Meaning | What to do |
 |---|---|---|
-| Write verified | New bytes confirmed | Cycle the ignition to apply |
+| Write verified, cluster restarted | New bytes confirmed, before and after the restart | Nothing |
+| Write verified, restart skipped or refused | New bytes confirmed, but not applied yet | Ignition off, lock the car, let it sleep |
+| Write verified, not answering yet | The restart was sent; it hasn't come back | Probe again in a moment |
+| Changed across the restart | The bytes didn't survive it | Don't retry. Use the old bytes file |
 | Refused / unchanged | Read back: nothing changed | Fix the cause, try again |
 | Original bytes restored | Wrong bytes appeared; old ones put back and confirmed | Don't retry until you know why |
 | WRITE STATE UNKNOWN | Sent, but can't be read back. The app won't write blind | Keep ignition and charger on, reconnect, probe |

@@ -930,7 +930,8 @@ void App::drawWritePanel() {
         using S = Ic204Coding::Result::Status;
         bool severe = lastWrite_.status == S::VerifyFailedNotRestored ||
                       lastWrite_.status == S::VerifyUnknown ||
-                      lastWrite_.status == S::NeighboursChanged;
+                      lastWrite_.status == S::NeighboursChanged ||
+                      lastWrite_.status == S::LostAfterRestart;
         ImVec4 c = lastWrite_.ok() ? theme::kGood : (severe ? theme::kError : theme::kWarn);
         ImGui::PushStyleColor(ImGuiCol_Text, c);
         ImGui::TextWrapped("%s", lastWrite_.message.c_str());
@@ -973,6 +974,8 @@ void App::drawWriteConfirmModal() {
     if (overUnknown)
         ImGui::TextColored(theme::kError, "The current bytes match no known preset. They will be "
                                           "saved to a file first.");
+    ImGui::TextColored(theme::kMuted, "After a verified write the cluster restarts by itself: "
+                                      "gauges may drop out for a moment.");
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::Text("Type %s to confirm:", word);
     ImGui::SetNextItemWidth(120);

@@ -24,7 +24,11 @@ public:
     void setWritesEnabled(bool on) {
         writesEnabled_ = on;
         writesLeft_    = on ? kWriteBudget : 0;
+        resetArmed_    = false;
     }
+    // The one reset this tool can send: a hard reset (11 01), once, armed only
+    // after a write has really gone out while writing is enabled.
+    void armReset() { resetArmed_ = writesEnabled_ && writesLeft_ < kWriteBudget; }
     bool writesEnabled() const { return writesEnabled_; }
     virtual std::vector<uint8_t> request(const std::string& hexPdu, int timeoutMs = 2000) = 0;
     virtual bool isConnected() const = 0;
@@ -105,6 +109,11 @@ public:
         // own failed-attempt counter, which this tool must not touch.
         if (!pdu.empty() && pdu[0] == 0x27 && !targetsCluster()) return false;
         if (isAllowedReadOnly(pdu)) return true;
+        if (pdu.size() == 2 && pdu[0] == 0x11 && pdu[1] == 0x01) {
+            bool ok = resetArmed_ && targetsCluster() && supportsWrite();
+            resetArmed_ = false;
+            return ok;
+        }
         if (!writesEnabled_ || writesLeft_ <= 0 || !targetsCluster() || !supportsWrite() ||
             !isAllowedCodingWrite(pdu))
             return false;
@@ -115,6 +124,7 @@ public:
 protected:
     bool writesEnabled_ = false;
     int  writesLeft_    = 0;
+    bool resetArmed_    = false;
 
 private:
     static uint32_t beAddr(const std::vector<uint8_t>& pdu) {

@@ -76,7 +76,8 @@ public:
     Write write = Write::Normal;
     std::vector<uint8_t> mem;
     std::vector<std::vector<uint8_t>> wire;      // everything that passed the gate
-    int writes = 0, transientReadFails = 0, lateReads = 0;
+    int writes = 0, transientReadFails = 0, lateReads = 0, resets = 0, bootReads = 0, resetsAsked = 0;
+    bool refuseReset = false, silentReset = false, loseOnReset = false;
     bool clobberNeighbour = false, flappingReads = false, cluster = true;
 
     explicit FakeCluster(const Bytes9& coding = kOff) : mem(16384, 0xFF) {
@@ -92,12 +93,21 @@ public:
 
     std::vector<uint8_t> request(const std::string& hex, int) override {
         auto p = hexu::fromHex(hex);
+        if (!p.empty() && p[0] == 0x11) ++resetsAsked;       // even if the gate says no
         if (!gate(p)) return {};
         wire.push_back(p);
         if (dead_) return {};
         if (p[0] == 0x23) return read(p);
         if (p[0] == 0x3D) return applyWrite(p);
         if (p[0] == 0x10) return {0x50, p[1]};
+        if (p[0] == 0x11) {
+            if (refuseReset) return {0x7F, 0x11, 0x22};
+            ++resets;
+            transientReadFails = bootReads;
+            if (loseOnReset) set(kOff);
+            if (silentReset) return {};
+            return {0x51, 0x01};
+        }
         return {};
     }
     bool isConnected() const override { return true; }
@@ -166,6 +176,7 @@ struct Rig {
         r.dir                      = dir;
         r.swTag                    = "2049022903";
         r.settleMs                 = 0;
+        r.restartWaitMs            = 0;
         return coder.writeCoding(r);
     }
     std::string journal() const {
@@ -364,6 +375,100 @@ static writegate::State goodState() {
         s.currentRecognized = s.addressesCluster = s.adapterCanWrite = s.rehearsed = s.armed = true;
     s.volts = 13.2f;
     return s;
+}
+
+static int wireResets(const FakeCluster& f) {
+    int n = 0;
+    for (const auto& p : f.wire) if (p[0] == 0x11) ++n;
+    return n;
+}
+
+static void testRestart() {
+    // A verified write restarts the cluster, once, after the write.
+    { Rig r;
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::Ok); CHECK(res.resetSent);
+      CHECK(r.fake.resets == 1); CHECK(wireResets(r.fake) == 1);
+      size_t wrote = 0, reset = 0;
+      for (size_t i = 0; i < r.fake.wire.size(); ++i) {
+          if (r.fake.wire[i][0] == 0x3D) wrote = i;
+          if (r.fake.wire[i][0] == 0x11) reset = i;
+      }
+      CHECK(wrote < reset);
+      CHECK(r.journal().find("restart:") < r.journal().find("result:")); }
+    // A restore applies the same way.
+    { Rig r(kGarbage); CHECK(r.write(kMono, true).status == S::Ok); CHECK(r.fake.resets == 1); }
+    // A cluster may restart without answering, and take a while to come back.
+    { Rig r; r.fake.silentReset = true; r.fake.bootReads = 5;
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::Ok); CHECK(wireResets(r.fake) == 1);
+      CHECK(res.message.find("still reads") != std::string::npos); }
+    { Rig r; r.fake.bootReads = 100;                 // not back yet: Ok, but says so
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::Ok); CHECK(wireResets(r.fake) == 1);
+      CHECK(res.message.find("probe again") != std::string::npos); }
+    // The new bytes must survive it.
+    { Rig r; r.fake.loseOnReset = true;
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::LostAfterRestart); CHECK(!res.ok());
+      CHECK(r.wireWrites() == 1); }                  // and no write follows it
+    // Refused: the write still stands, no second try.
+    { Rig r; r.fake.refuseReset = true;
+      auto res = r.write(k3Pot);
+      CHECK(res.status == S::Ok); CHECK(!res.resetSent); CHECK(wireResets(r.fake) == 1); }
+    // Battery or cancel at the last moment: no restart.
+    { Rig r; int calls = 0;
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kOff; q.dir = r.dir; q.settleMs = 0; q.restartWaitMs = 0;
+      q.interlock = [&calls] { return ++calls == 1 ? std::string() : std::string("cancelled."); };
+      auto res = r.coder.writeCoding(q);
+      CHECK(res.status == S::Ok); CHECK(wireResets(r.fake) == 0);
+      CHECK(r.fake.coding() == k3Pot); }
+    // Never after anything short of a fully verified write.
+    using W = FakeCluster::Write;
+    for (W w : {W::Rejected, W::LostNotApplied, W::AckNotApplied, W::TornOnce, W::TornAlways,
+                W::BusDies, W::TornThenDead}) {
+        Rig r(kMono); r.fake.write = w;
+        auto res = r.write(k3Pot);
+        CHECK(!res.ok()); CHECK(wireResets(r.fake) == 0);
+    }
+    { Rig r; r.fake.clobberNeighbour = true; r.write(k3Pot); CHECK(wireResets(r.fake) == 0); }
+    { Rig r(k3Pot); r.write(k3Pot); CHECK(wireResets(r.fake) == 0); }      // nothing to apply
+    { Rig r(kMono);                                                        // rehearsal
+      Ic204Coding::Request q;
+      q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0; q.dryRun = true;
+      r.coder.writeCoding(q);
+      CHECK(r.fake.resetsAsked == 0); }
+
+    // At the wire: only 11 01, only once, only after a write went out.
+    FakeCluster t;
+    CHECK(!t.gate(pdu("1101")));                     // never by itself
+    t.armReset();
+    CHECK(!t.gate(pdu("1101")));                     // writes off: arming does nothing
+    t.setWritesEnabled(true);
+    t.armReset();
+    CHECK(!t.gate(pdu("1101")));                     // no write sent yet
+    CHECK(t.gate(writePdu(k3Pot)));
+    CHECK(!t.gate(pdu("1101")));                     // sent, but not armed
+    t.armReset();
+    CHECK(!t.gate(pdu("1103")));                     // other resets stay refused
+    CHECK(!t.gate(pdu("1102")));
+    t.armReset();
+    CHECK(t.gate(pdu("1101")));
+    CHECK(!t.gate(pdu("1101")));                     // once
+    t.armReset();
+    t.setWritesEnabled(false);
+    CHECK(!t.gate(pdu("1101")));                     // disarming clears it
+    FakeCluster other;                               // a write went out, then the ids changed
+    other.setWritesEnabled(true);
+    CHECK(other.gate(writePdu(k3Pot)));
+    other.cluster = false;
+    other.armReset();
+    CHECK(!other.gate(pdu("1101")));
+    struct NoWrites : FakeCluster { bool supportsWrite() const override { return false; } } adapter;
+    adapter.setWritesEnabled(true);
+    adapter.armReset();
+    CHECK(!adapter.gate(pdu("1101")));               // an ELM327 can't reach it either
 }
 
 static void testRehearsal() {
@@ -949,6 +1054,7 @@ int main() {
         {"write: happy path",     testWriteHappyPath},
         {"write: refusals",       testWriteRefusals},
         {"write: failure modes",  testWriteFailureModes},
+        {"restart after write",   testRestart},
         {"rehearsal",             testRehearsal},
         {"write preconditions",   testWriteGate},
         {"saved files",           testSafeFile},

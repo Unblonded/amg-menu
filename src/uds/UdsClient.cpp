@@ -119,6 +119,11 @@ UdsClient::Response UdsClient::writeMemoryByAddress(uint32_t address,
     return r;
 }
 
+UdsClient::Response UdsClient::ecuHardReset() {
+    if (t_) t_->armReset();
+    return transact("1101", 3000);
+}
+
 void UdsClient::testerPresent() {
     if (t_) t_->request("3E00", 600);
 }

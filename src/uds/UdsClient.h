@@ -14,6 +14,7 @@
 //   0x27 SecurityAccess             (seed/key handshake — key via provider)
 //   0x3E TesterPresent              (keep-alive)
 //   0x3D WriteMemoryByAddress       (coding window only; off unless enabled)
+//   0x11 ECUReset                   (hard reset, once, only after a write)
 //
 // WriteMemoryByAddress is restricted to the 9-byte AMG coding window by the
 // transport wire gate; there is no WriteDataByIdentifier.
@@ -48,6 +49,10 @@ public:
     // the transport refuses any other address/length even with writes enabled.
     // Expects positive response 0x7D.
     Response writeMemoryByAddress(uint32_t address, const std::vector<uint8_t>& data);
+    // ECUReset, hard (11 01). The transport refuses it unless a write has gone
+    // out since writing was enabled. Never retried. A cluster may restart without
+    // answering, so "no response" here doesn't mean it didn't happen.
+    Response ecuHardReset();
     void     testerPresent();
 
     // Full SecurityAccess for one level pair (seedSub e.g. 0x09, keySub 0x0A).
