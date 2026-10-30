@@ -36,11 +36,14 @@ struct Relock {
 } // namespace
 
 App::App() {
-    std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", exepath::dir().c_str());
+    std::string dataDir = exepath::dataDir();
+    std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", dataDir.c_str());
+    std::error_code dirEc;
+    fs::create_directories(dataDir, dirEc);   // the lockout file below lives here
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
         [this](const SeedKeyRequest& r) { return onKeyRequest(r); });
     uds_.setSeedKeyProvider(provider_.get());
-    uds_.setLockoutFile(exepath::dir() + "/.ic204_key_lockout");
+    uds_.setLockoutFile(dataDir + "/.ic204_key_lockout");
     devices_ = SerialPort::list();
     // Default target to the AIRMATIC 3-pot colour preset if present.
     const auto& t = variants::table();

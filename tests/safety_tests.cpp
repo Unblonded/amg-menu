@@ -9,6 +9,7 @@
 #include "transport/OpenPort.h"
 #include "uds/UdsClient.h"
 #include "uds/UnlockEcuProvider.h"
+#include "util/ExePath.h"
 #include "util/Hex.h"
 #include "util/SafeFile.h"
 
@@ -585,6 +586,11 @@ static void testSafeFile() {
     CHECK(::stat(p.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);   // backups stay private
     CHECK(safefile::appendLine(dir + "/j.log", "x"));
     CHECK(::stat((dir + "/j.log").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    // Undo files never live inside an app that can be deleted or replaced.
+    CHECK(exepath::dataDirFor("/Applications/amg-menu.app/Contents/MacOS", "/Users/x") == "/Users/x/amg-menu");
+    CHECK(exepath::dataDirFor("/opt/amg-menu", "/Users/x") == "/opt/amg-menu");
+    CHECK(exepath::dataDirFor("/home/x/build", "/home/x") == "/home/x/build");
 
     // two saves inside one second must both survive
     auto one = Ic204Coding::saveOldBytes(kMono, dir, "2049022903");

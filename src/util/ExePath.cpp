@@ -1,4 +1,5 @@
 #include "util/ExePath.h"
+#include <cstdlib>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -39,6 +40,19 @@ std::string dir() {
     buf[n] = '\0';
     return parentOf(buf.data());
 #endif
+}
+
+std::string dataDirFor(const std::string& exeDir, const std::string& home) {
+    const std::string bundled = ".app/Contents/MacOS";
+    bool inApp = exeDir.size() >= bundled.size() &&
+                 exeDir.compare(exeDir.size() - bundled.size(), bundled.size(), bundled) == 0;
+    if (!inApp || home.empty()) return exeDir;
+    return home + "/amg-menu";
+}
+
+std::string dataDir() {
+    const char* home = std::getenv("HOME");
+    return dataDirFor(dir(), home ? home : "");
 }
 
 } // namespace exepath

@@ -167,8 +167,11 @@ automatically.
 ```sh
 cmake -S . -B build
 cmake --build build -j
-./build/amg-menu
+open build/amg-menu.app
 ```
+
+On Linux, run `./build/amg-menu` instead. The macOS app keeps backups and its
+lockout file in `~/amg-menu`, outside the app, so replacing it can't lose them.
 
 macOS: the OpenPort 2.0 enumerates as `/dev/cu.usbmodem*` (install the Tactrix /
 FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
@@ -241,18 +244,16 @@ git push origin v0.1.0
 Running the **Release** workflow by hand from the Actions tab does the build and
 tests only, and publishes nothing.
 
-A downloaded program isn't marked as runnable, so do that first. The macOS build
-isn't signed either, so macOS blocks it until you clear the download flag:
+On macOS, download the `.app.zip`. Safari unzips it for you, leaving `amg-menu.app`
+to drag into Applications. The app isn't signed with an Apple developer ID, so
+macOS blocks the first launch. Clear the download flag once:
 
 ```sh
-chmod +x amg-menu-v0.1.2-macos-universal
+xattr -dr com.apple.quarantine /Applications/amg-menu.app
 ```
 
-```sh
-xattr -d com.apple.quarantine amg-menu-v0.1.2-macos-universal
-```
-
-Linux only needs the `chmod` step.
+The plain programs aren't marked as runnable after downloading, so run `chmod +x`
+on them first. On macOS they need the `xattr` step as well.
 
 ## Layout
 

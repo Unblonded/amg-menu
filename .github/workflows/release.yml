@@ -50,7 +50,15 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          cp build/amg-menu "dist/amg-menu-$GITHUB_REF_NAME-$TARGET"
+          name="amg-menu-$GITHUB_REF_NAME-$TARGET"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # A .app is a folder, so it can only be hosted as a zip.
+            codesign --force --deep --sign - build/amg-menu.app
+            ditto -c -k --keepParent build/amg-menu.app "dist/$name.app.zip"
+            cp build/amg-menu.app/Contents/MacOS/amg-menu "dist/$name"
+          else
+            cp build/amg-menu "dist/$name"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

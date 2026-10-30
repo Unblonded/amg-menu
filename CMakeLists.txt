@@ -50,7 +50,7 @@ target_link_libraries(imgui PUBLIC glfw)
 find_package(OpenGL REQUIRED)
 
 # ---- application ----
-add_executable(amg-menu
+add_executable(amg-menu MACOSX_BUNDLE
     src/main.cpp
     src/app/App.cpp
     src/util/Log.cpp
@@ -68,6 +68,8 @@ add_executable(amg-menu
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Coding.cpp
 )
+set_target_properties(amg-menu PROPERTIES
+    MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/cmake/Info.plist.in)
 target_include_directories(amg-menu PRIVATE src)
 target_link_libraries(amg-menu PRIVATE imgui OpenGL::GL)
 target_compile_definitions(amg-menu PRIVATE GL_SILENCE_DEPRECATION)
@@ -91,6 +93,7 @@ add_executable(safety-tests
     tests/safety_tests.cpp
     src/util/Log.cpp
     src/util/SafeFile.cpp
+    src/util/ExePath.cpp
     src/transport/SerialPort.cpp
     src/transport/Elm327.cpp
     src/transport/OpenPortParser.cpp
