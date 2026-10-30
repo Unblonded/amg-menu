@@ -411,7 +411,7 @@ static void testWriteGate() {
     bad.adapterCanWrite = false;
     CHECK(blocker(bad) != nullptr);
 
-    CHECK(writegate::voltsOk(writegate::kMinVolts));
+    CHECK(writegate::voltsOk(writegate::kDefaultMinVolts));
     CHECK(writegate::voltsOk(12.8f));
     CHECK(writegate::voltsOk(14.4f));
     CHECK(writegate::voltsOk(15.5f));
@@ -421,6 +421,22 @@ static void testWriteGate() {
         s.volts = v;
         CHECK(blocker(s) != nullptr);
     }
+
+    // The operator can move the floor, but not under 12 V or past the ceiling.
+    CHECK(!writegate::voltsOk(12.3f));                     // the default still holds
+    CHECK(writegate::voltsOk(12.3f, 12.2f));
+    CHECK(writegate::voltsOk(12.0f, 12.0f));
+    CHECK(!writegate::voltsOk(11.9f, 12.0f));
+    CHECK(!writegate::voltsOk(11.9f, 5.0f));               // can't be set below the limit
+    CHECK(!writegate::voltsOk(12.9f, 13.0f));              // raising it is honoured
+    CHECK(!writegate::voltsOk(15.6f, 12.0f));
+    CHECK(!writegate::voltsOk(-1.0f, 12.0f));              // no reading is never OK
+    auto low = goodState();
+    low.volts = 12.3f;
+    CHECK(blocker(low) != nullptr);
+    low.minVolts = 12.2f;
+    CHECK(blocker(low) == nullptr);
+    CHECK(writegate::kLowestMinVolts >= 12.0f);
 
     CHECK(!writegate::expired(1000, 0, 2000));
     CHECK(writegate::expired(2000, 0, 2000));

@@ -69,10 +69,12 @@ before anything is sent:
   be a different car. A partial backup that skipped `0x1D0` doesn't count.
 - Current bytes recognized (cleared `FF` or a known preset). Only a restore can
   replace unrecognized bytes.
-- Battery **12.8-15.5 V** at the adapter. This is a hard stop, and no reading
-  counts as a fail. With the ignition on, a battery alone sits below 12.8 V, so
-  this measures that a charger is really connected. A running engine can also
-  reach it, so the engine-off check is still yours.
+- Battery between the **minimum battery** slider and 15.5 V at the adapter. This
+  is a hard stop, and no reading counts as a fail. The slider runs from 12.0 to
+  15.0 V and starts at 12.8 V. With the ignition on, a battery alone sits below
+  12.8 V, so at that setting or higher the check shows a charger is really
+  connected. Set it lower and the app warns you that it can no longer tell. A
+  running engine can also reach it, so the engine-off check is still yours.
 - **Rehearse** passed for this exact change. It runs every check a write would,
   saves the old bytes, then stops, with writes off at the wire. A different preset
   or different current bytes needs a new rehearsal, and each write uses one up.
@@ -168,7 +170,7 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
   The app won't touch the car until you tick the vehicle checklist (stationary,
   engine off, ignition on, charger connected). The header shows the live battery
   voltage, and the app warns before a backup or probe below 12.2 V. Writes are
-  refused outright outside 12.8-15.5 V.
+  refused outright outside the limits set in the write panel.
 - Everything goes through the wire gate described above. The raw ELM327
   AT-command path is private to the adapter setup code, and an ELM327 sends only
   the bytes the gate checked.
@@ -211,6 +213,24 @@ ctest --test-dir build --output-on-failure
 ```
 
 Run it after any change to `src/transport`, `src/uds` or `src/flow`.
+
+## Releases
+
+Pushing a `v*` tag builds the app for macOS (Apple Silicon and Intel) and Linux
+(x86-64), runs `safety-tests` on each, and publishes a GitHub release with the
+archives and their SHA-256 checksums. If any test fails, nothing is published.
+
+```sh
+git tag v0.1.0
+```
+
+```sh
+git push origin v0.1.0
+```
+
+Running the **Release** workflow by hand from the Actions tab does the build and
+tests only, and publishes nothing. The macOS app isn't signed, so macOS will
+block it the first time: right-click it and choose Open.
 
 ## Layout
 

@@ -128,6 +128,7 @@ private:
 
     // ---- write (AMG coding) ----
     bool                           writeArmed_ = false;      // operator toggled writing on
+    float                          writeMinVolts_ = writegate::kDefaultMinVolts; // UI thread
     long long                      writeArmedAt_ = 0;
     std::atomic<bool>              writing_{false};          // a write is in progress
     // The exact change a passed rehearsal covers. Anything else needs its own.

@@ -9,11 +9,14 @@
 namespace writegate {
 
 // At the adapter (OBD pin 16). With the ignition on, a battery alone sits below
-// the floor, so this measures that a charger really is connected rather than
-// taking the checklist's word for it. Above the ceiling something is wrong with
-// the supply (a jump pack, say).
-constexpr float kMinVolts = 12.8f;
-constexpr float kMaxVolts = 15.5f;
+// the default floor, so it measures that a charger really is connected rather
+// than taking the checklist's word for it. The operator can lower or raise the
+// floor, but never below kLowestMinVolts. Above the ceiling something is wrong
+// with the supply (a jump pack, say).
+constexpr float kDefaultMinVolts = 12.8f;
+constexpr float kLowestMinVolts  = 12.0f;
+constexpr float kHighestMinVolts = 15.0f;
+constexpr float kMaxVolts        = 15.5f;
 
 // How long a confirmation stays good: the car may not be as it was when ticked.
 constexpr long long kArmTtlMs       = 2 * 60 * 1000;
@@ -23,7 +26,9 @@ inline bool expired(long long nowMs, long long sinceMs, long long ttlMs) {
 }
 
 // Unknown (negative) is not OK: a reading that can't be taken proves nothing.
-inline bool voltsOk(float v) { return v >= kMinVolts && v <= kMaxVolts; }
+inline bool voltsOk(float v, float minVolts = kDefaultMinVolts) {
+    return v >= (minVolts < kLowestMinVolts ? kLowestMinVolts : minVolts) && v <= kMaxVolts;
+}
 
 struct State {
     bool  connected          = false;
@@ -37,6 +42,7 @@ struct State {
     bool  addressesCluster   = false;
     bool  adapterCanWrite    = false;
     float volts              = -1.0f;
+    float minVolts           = kDefaultMinVolts;
     bool  armed              = false;
     bool  restore            = false; // recovery: fewer steps, and may replace
                                       // unrecognized bytes
@@ -57,8 +63,9 @@ inline const char* blocker(const State& s) {
     if (!s.probed)             return "Probe 0x1D0 first.";
     if (!s.currentRecognized && !s.restore)
                                return "0x1D0 holds unrecognized bytes; only a restore can replace them.";
-    if (!voltsOk(s.volts))     return "Battery must read 12.8-15.5 V at the adapter (connect a "
-                                      "charger; ignition on).";
+    if (!voltsOk(s.volts, s.minVolts))
+                               return "Battery is outside the limits in the write panel (connect "
+                                      "a charger; ignition on).";
     if (!s.rehearsed && !s.restore)
                                return "Rehearse this write first.";
     if (!s.armed)              return "Writing is not armed.";

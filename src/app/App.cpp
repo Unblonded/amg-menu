@@ -186,6 +186,7 @@ writegate::State App::writeState(bool restore) const {
     s.addressesCluster   = t && t->targetsCluster();
     s.adapterCanWrite    = t && t->supportsWrite();
     s.volts              = batteryV_.load();
+    s.minVolts           = writeMinVolts_;
     s.armed              = writeArmed_;
     s.restore            = restore;
     return s;
@@ -404,7 +405,8 @@ void App::startRehearsal() {
     req.swTag           = identifiedSw_;
     req.dryRun          = true;
     rehearsed_          = false;
-    runOnWorker([this, req]() mutable {
+    float minVolts      = writeMinVolts_;
+    runOnWorker([this, req, minVolts]() mutable {
         ITransport* t = active_.load();
         if (!t) { Log::instance().error("Rehearsal stopped: no active transport."); return; }
         Relock relock{uds_};
@@ -414,10 +416,10 @@ void App::startRehearsal() {
                                   "', not " + req.swTag + ".");
             return;
         }
-        req.interlock = [t]() -> std::string {
+        req.interlock = [t, minVolts]() -> std::string {
             auto v = t->batteryVoltage();
-            if (v && writegate::voltsOk(static_cast<float>(*v))) return {};
-            return "battery outside 12.8-15.5 V, or no reading.";
+            if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
+            return "battery outside the limits in the write panel, or no reading.";
         };
         Ic204Backup io(uds_);
         Ic204Coding coder(uds_, io);
@@ -467,18 +469,19 @@ void App::startWriteCoding() {
     // Pick the key source for this write.
     bool autoKey = useAutoKey_;
     std::string exe = unlockExe_, db = unlockDb_;
-    runOnWorker([this, req, autoKey, exe, db, probeTarget]() mutable {
+    float minVolts = writeMinVolts_;
+    runOnWorker([this, req, autoKey, exe, db, probeTarget, minVolts]() mutable {
         struct Done { std::atomic<bool>& f; ~Done() { f.store(false); } } done{writing_};
         ITransport* t = active_.load();
         if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
 
         // A fresh reading: the header's can be 3 s old, and no reading means no car.
-        auto voltsFault = [t]() -> std::string {
+        auto voltsFault = [t, minVolts]() -> std::string {
             auto v = t->batteryVoltage();
-            if (v && writegate::voltsOk(static_cast<float>(*v))) return {};
+            if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
             char b[80];
             if (v) std::snprintf(b, sizeof(b), "battery at %.2f V (needs %.1f-%.1f V).", *v,
-                                 writegate::kMinVolts, writegate::kMaxVolts);
+                                 minVolts, writegate::kMaxVolts);
             else   std::snprintf(b, sizeof(b), "the adapter gave no battery reading.");
             return b;
         };
@@ -593,7 +596,8 @@ void App::drawHeaderBar() {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Measured by the adapter at OBD pin 16, every 3 s.\n"
                                   "Below 12.2 V: connect a charger before reading.\n"
-                                  "Writing needs 12.8-15.5 V.");
+                                  "Writing needs %.1f-%.1f V.",
+                                  writeMinVolts_, writegate::kMaxVolts);
         }
         ImGui::SameLine(0, 24);
         if (linkLost_.load()) ImGui::TextColored(theme::kError, "LINK LOST - disconnect");
@@ -855,7 +859,20 @@ void App::drawWritePanel() {
     req(ws.fullBackup, "full EEPROM backup on this connection");
     req(ws.probed, "0x1D0 probed");
     if (ws.probed) req(ws.currentRecognized, "current 0x1D0 is recognized (FF or a known preset)");
-    req(writegate::voltsOk(ws.volts), "battery 12.8-15.5 V at the adapter (charger on)");
+    {
+        char label[64];
+        std::snprintf(label, sizeof(label), "battery %.1f-%.1f V at the adapter",
+                      writeMinVolts_, writegate::kMaxVolts);
+        req(writegate::voltsOk(ws.volts, writeMinVolts_), label);
+    }
+    ImGui::BeginDisabled(!idle);
+    ImGui::SetNextItemWidth(200);
+    ImGui::SliderFloat("minimum battery", &writeMinVolts_, writegate::kLowestMinVolts,
+                       writegate::kHighestMinVolts, "%.1f V", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::EndDisabled();
+    if (writeMinVolts_ < writegate::kDefaultMinVolts - 0.05f)
+        ImGui::TextColored(theme::kWarn, "Below %.1f V the app can't tell a charger is connected.",
+                           writegate::kDefaultMinVolts);
     req(ws.rehearsed, "write rehearsed for this preset");
 
     ImGui::Dummy(ImVec2(0, 4));
@@ -951,6 +968,9 @@ void App::drawWriteConfirmModal() {
     // Replacing bytes we don't understand gets its own, harder-to-type word.
     bool overUnknown = !variants::isRecognized(coding_.current);
     const char* word = overUnknown ? "OVERWRITE" : "WRITE";
+    if (writeMinVolts_ < writegate::kDefaultMinVolts - 0.05f)
+        ImGui::TextColored(theme::kWarn, "Minimum battery is set to %.1f V, so a charger isn't "
+                                         "proven connected.", writeMinVolts_);
     if (overUnknown)
         ImGui::TextColored(theme::kError, "The current bytes match no known preset. They will be "
                                           "saved to a file first.");
