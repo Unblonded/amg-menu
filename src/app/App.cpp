@@ -59,6 +59,7 @@ void App::runOnWorker(std::function<void()> fn, const char* name) {
 
 std::optional<std::array<uint8_t, 8>> App::onKeyRequest(const SeedKeyRequest& req) {
     std::unique_lock<std::mutex> lk(kx_.m);
+    if (cancel_.load()) return std::nullopt; // app shutting down / action cancelled
     kx_.req       = req;
     kx_.pending   = true;
     kx_.answered  = false;
@@ -265,7 +266,7 @@ void App::drawConnectionPanel() {
         if (ImGui::Button("Identify SW", ImVec2(120, 0))) startIdentify();
         ImGui::EndDisabled();
     }
-    if (!identifiedSw_.empty()) {
+    if (!busy() && !identifiedSw_.empty()) { // worker may be writing it while busy
         ImGui::SameLine();
         ImGui::TextColored(theme::kGood, "SW %s", identifiedSw_.c_str());
     }
@@ -363,7 +364,7 @@ void App::drawCodingPanel() {
                 ImGui::BulletText("0x1D0+%d : %02X -> %02X", off,
                                   coding_.current[off], coding_.target[off]);
         }
-    } else if (!coding_.read) {
+    } else if (!busy() && !coding_.read) {
         ImGui::TextColored(theme::kMuted, "Run \"Probe coding 0x1D0\" to read the live bytes.");
     }
     ImGui::Dummy(ImVec2(0, 6));

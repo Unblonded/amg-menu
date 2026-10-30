@@ -32,8 +32,6 @@ public:
     bool isConnected() const override { return port_.isOpen() && channelOpen_; }
     const char* name() const override { return "OpenPort 2.0"; }
 
-    static bool isAllowedReadOnly(const std::vector<uint8_t>& pdu);
-
 private:
     // text command helpers
     void        sendLine(const std::string& cmd);

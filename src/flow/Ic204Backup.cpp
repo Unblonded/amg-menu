@@ -78,26 +78,43 @@ std::vector<uint8_t> Ic204Backup::fullRead(std::function<void(int,int)> progress
     }
     Log::instance().info("Full read: 16384 bytes, block=" + std::to_string(block));
 
+    // Two passes: read, then read again and compare. ReadMemoryByAddress replies
+    // do not echo the address, so a late reply landing on the wrong request would
+    // otherwise go into the backup unnoticed.
     std::vector<uint8_t> buf;
     buf.reserve(kEepromSize);
-    int lastPct = -1, sinceAlive = 0;
-    for (int off = 0; off < kEepromSize; ) {
-        if (cancel.load()) { Log::instance().warn("Full read cancelled by operator."); return {}; }
-        int want = std::min(block, kEepromSize - off);
-        auto chunk = readBlockWithFallback(static_cast<uint32_t>(off), want);
-        if (chunk.empty()) return {};
-        buf.insert(buf.end(), chunk.begin(), chunk.end());
-        off += want;
+    int sinceAlive = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) Log::instance().info("Verifying: second read pass…");
+        int lastPct = -1;
+        for (int off = 0; off < kEepromSize; ) {
+            if (cancel.load()) { Log::instance().warn("Full read cancelled by operator."); return {}; }
+            int want = std::min(block, kEepromSize - off);
+            auto chunk = readBlockWithFallback(static_cast<uint32_t>(off), want);
+            if (chunk.empty()) return {};
+            if (pass == 0) {
+                buf.insert(buf.end(), chunk.begin(), chunk.end());
+            } else if (!std::equal(chunk.begin(), chunk.end(), buf.begin() + off)) {
+                char b[80];
+                std::snprintf(b, sizeof(b), "Verify mismatch @0x%04X — backup discarded.", off);
+                Log::instance().error(b);
+                return {};
+            }
+            off += want;
 
-        int pct = (off * 100) / kEepromSize;
-        if (pct != lastPct) { if (progress) progress(off, kEepromSize); lastPct = pct; }
-        if (pct % 25 == 0 && pct != 0) {
-            char b[48]; std::snprintf(b, sizeof(b), "  ... %d%% (0x%04X)", pct, off);
-            Log::instance().info(b);
+            int pct = (off * 100) / kEepromSize;
+            if (pct != lastPct) {
+                if (progress) progress(pass * kEepromSize + off, 2 * kEepromSize);
+                if (pct % 25 == 0) {
+                    char b[48]; std::snprintf(b, sizeof(b), "  ... %d%% (0x%04X)", pct, off);
+                    Log::instance().info(b);
+                }
+                lastPct = pct;
+            }
+            if (++sinceAlive >= 20) { uds_.testerPresent(); sinceAlive = 0; }
         }
-        if (++sinceAlive >= 20) { uds_.testerPresent(); sinceAlive = 0; }
     }
-    Log::instance().good("Full read complete: 16384 bytes.");
+    Log::instance().good("Full read complete and verified: 16384 bytes.");
     return buf;
 }
 
@@ -121,6 +138,7 @@ std::string Ic204Backup::saveDump(const std::vector<uint8_t>& data,
     if (!f) { Log::instance().error(std::string("Could not write backup: ") + name); return {}; }
     f.write(reinterpret_cast<const char*>(data.data()), data.size());
     f.close();
+    if (!f) { Log::instance().error(std::string("Write failed (disk full?): ") + name); return {}; }
     Log::instance().good(std::string("Backup saved: ") + name);
     return name;
 }

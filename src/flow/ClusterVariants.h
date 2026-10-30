@@ -53,16 +53,23 @@ inline bool isAllFF(const std::array<uint8_t, 9>& b) {
     return true;
 }
 
-// Exact match against a preset's significant window.
-inline const Preset* match(const std::array<uint8_t, 9>& read9) {
+// Exact match against a preset's significant window. Some presets share the
+// same bytes (e.g. MONO_FULL_V3 / COLOR_5POT_V1), so every match is returned.
+inline std::vector<const Preset*> matchAll(const std::array<uint8_t, 9>& read9) {
+    std::vector<const Preset*> out;
     for (const auto& p : table()) {
         size_t n = p.full9 ? 9 : 8;
         bool ok = true;
         if (!p.full9 && read9[8] != 0xFF) ok = false;
         for (size_t i = 0; ok && i < n; ++i) if (read9[i] != p.bytes[i]) ok = false;
-        if (ok) return &p;
+        if (ok) out.push_back(&p);
     }
-    return nullptr;
+    return out;
+}
+
+inline const Preset* match(const std::array<uint8_t, 9>& read9) {
+    auto all = matchAll(read9);
+    return all.empty() ? nullptr : all.front();
 }
 
 inline const Preset* byLabel(const std::string& label) {

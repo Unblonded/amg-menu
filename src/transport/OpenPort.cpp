@@ -5,7 +5,6 @@
 #include <thread>
 #include <algorithm>
 #include <cstdio>
-#include <set>
 
 static long long nowMs() {
     using namespace std::chrono;
@@ -13,22 +12,16 @@ static long long nowMs() {
 }
 static void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-bool OpenPort::isAllowedReadOnly(const std::vector<uint8_t>& pdu) {
-    static const std::set<uint8_t> kRead = {0x10, 0x19, 0x1A, 0x21, 0x22, 0x23, 0x27, 0x3E};
-    if (pdu.empty()) return false;
-    uint8_t sid = pdu[0];
-    if (!kRead.count(sid)) return false;
-    if (sid == 0x10) {                      // only default(1)/extended(3) sessions
-        int sub = pdu.size() > 1 ? (pdu[1] & 0x7F) : -1;
-        if (sub != 1 && sub != 3) return false;
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------- open/close
 
 bool OpenPort::open(const std::string& device, const Config& cfg) {
     cfg_ = cfg;
+    // reset any state left over from a previous connection
+    parser_ = OpenPortParser{};
+    textQ_.clear();
+    frameQ_.clear();
+    filterId_.clear();
+    channelOpen_ = false;
     if (!port_.open(device, 115200)) return false;
 
     Log::instance().info("OpenPort: bringing up link (read-only=" +
@@ -204,7 +197,6 @@ std::vector<uint8_t> OpenPort::receiveMessage(long long deadlineMs) {
     while (true) {
         auto f = nextFrame(deadlineMs);
         if (f.empty()) return {};
-        if (f.empty()) continue;
         int b0 = f[0] & 0xFF;
         int typ = b0 & 0xF0;
         if (typ == 0x00) {                       // single frame
@@ -224,6 +216,14 @@ std::vector<uint8_t> OpenPort::receiveMessage(long long deadlineMs) {
                 auto cf = nextFrame(nowMs() + 1000);
                 if (cf.empty()) { Log::instance().error("Missing consecutive frame."); return {}; }
                 if ((cf[0] & 0xF0) != 0x20) continue;
+                // a lost/duplicated frame would otherwise shift data silently
+                if ((cf[0] & 0x0F) != sn) {
+                    char b[64];
+                    std::snprintf(b, sizeof(b), "ISO-TP sequence error (got %X, want %X).",
+                                  cf[0] & 0x0F, sn);
+                    Log::instance().error(b);
+                    return {};
+                }
                 int got2 = std::min<int>((int)cf.size() - 1, total - got);
                 for (int i = 0; i < got2; ++i) out[got + i] = cf[1 + i];
                 got += got2;
@@ -302,6 +302,7 @@ std::vector<uint8_t> OpenPort::request(const std::string& hexPdu, int timeoutMs)
     // flush any stale frames, then send
     pumpOnce(1);
     frameQ_.clear();
+    textQ_.clear();
     transmit(pdu);
 
     long long deadline = nowMs() + to;

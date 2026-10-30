@@ -10,14 +10,17 @@
 // service PDUs and get hex response PDUs back.
 //
 // Nothing here writes to the ECU on its own — it is a dumb pipe used by
-// UdsClient. The AMG app this models targets the IC204 on the chassis CAN
-// (physical request id 0x747 / response 0x7xx), configurable below.
+// UdsClient, and like OpenPort it refuses any non-read service before sending.
+// Default ids match the OpenPort path (request 0x60A / response 0x481): both
+// adapters sit on the same OBD CAN bus, so the cluster answers the same ids
+// whichever one is plugged in. Configurable below.
 class Elm327 : public ITransport {
 public:
     struct Config {
-        std::string txHeader = "747";   // physical request CAN id to the IC204
-        std::string rxFilter = "7CF";   // expected response id (set via ATCRA)
+        std::string txHeader = "60A";   // physical request CAN id to the IC204
+        std::string rxFilter = "481";   // expected response id (set via ATCRA)
         bool        useCanFlowControl = true;
+        bool        readOnly = true;    // enforce the read-only allowlist
     };
 
     bool connect(const std::string& device, int baud, const Config& cfg);
@@ -39,9 +42,12 @@ public:
 private:
     // Read until the ELM prompt '>' or timeout. Returns raw ASCII.
     std::string readUntilPrompt(int timeoutMs);
+    // One request/response round trip (no pending handling).
+    std::vector<uint8_t> exchange(const std::string& hexPdu, int timeoutMs);
     static std::vector<uint8_t> parseHexResponse(const std::string& raw);
 
     SerialPort  port_;
     Config      cfg_;
     int         defaultTimeoutMs_ = 2000;
+    static constexpr int kPendingRetries = 3;
 };

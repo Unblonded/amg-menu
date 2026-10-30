@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cctype>
 #include <algorithm>
+#include <cstdio>
 
 static void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
@@ -54,7 +55,14 @@ bool Elm327::connect(const std::string& device, int baud, const Config& cfg) {
     at("ATCAF1");             // CAN auto-formatting (ELM does ISO-TP)
     at("ATSH" + cfg_.txHeader);
     at("ATCRA" + cfg_.rxFilter);
-    if (cfg_.useCanFlowControl) at("ATCFC1");
+    if (cfg_.useCanFlowControl) {
+        at("ATCFC1");
+        // Set flow control explicitly so it always goes to the cluster's request
+        // id (FC: continue, block size 0, STmin 0) instead of an inferred one.
+        at("ATFCSH" + cfg_.txHeader);
+        at("ATFCSD300000");
+        at("ATFCSM1");
+    }
     std::string v = at("ATI");
     if (v.find("ELM") == std::string::npos && v.find("OBD") == std::string::npos) {
         Log::instance().warn("Adapter did not identify as ELM327 — continuing anyway.");
@@ -73,25 +81,44 @@ void Elm327::disconnect() {
 }
 
 std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw) {
-    // Each response line looks like: "<id> <hexbytes...>" when headers are on.
-    // With ATCAF1 the ELM assembles multi-frame payloads and prints the full
-    // service response. We concatenate hex digits from data lines, dropping the
-    // CAN id prefix if present, and ignore status tokens.
-    std::vector<uint8_t> best;
+    // With ATH1 the ELM prints one CAN frame per line as "<3-hex id><PCI><data>",
+    // PCI byte included, so ISO-TP is reassembled here: a single frame is a whole
+    // message; a first frame gives the length and consecutive frames must follow
+    // in sequence. If several messages arrive (e.g. 7F xx 78 and then the real
+    // answer) the last complete one wins.
+    std::vector<uint8_t> last, msg;
     std::string cur;
+    size_t total = 0;
+    int sn = 0;
+    bool inMulti = false;
     auto flush = [&]() {
         if (cur.empty()) return;
-        // Strip a leading 3-hex-digit CAN id (headers on, 11-bit) if present.
-        std::string line = cur;
-        cur.clear();
-        // Remove whitespace.
         std::string packed;
-        for (char c : line) if (!std::isspace((unsigned char)c)) packed += c;
-        if (packed.size() >= 3) {
-            // Heuristic: with ATH1 the first 3 nibbles are the id.
-            std::string idless = packed.substr(3);
-            auto bytes = hexu::fromHex(idless);
-            if (!bytes.empty() && bytes.size() > best.size()) best = bytes;
+        for (char c : cur) if (!std::isspace((unsigned char)c)) packed += c;
+        cur.clear();
+        if (packed.size() < 5) return;
+        auto bytes = hexu::fromHex(packed.substr(3));   // drop the 11-bit id
+        if (bytes.empty()) return;
+        int pci = bytes[0] >> 4;
+        if (pci == 0) {                                 // single frame
+            size_t len = bytes[0] & 0x0F;
+            if (len == 0 || len > bytes.size() - 1) return;
+            last.assign(bytes.begin() + 1, bytes.begin() + 1 + len);
+            inMulti = false;
+        } else if (pci == 1 && bytes.size() >= 2) {     // first frame
+            total = ((size_t)(bytes[0] & 0x0F) << 8) | bytes[1];
+            msg.assign(bytes.begin() + 2, bytes.end());
+            sn = 1;
+            inMulti = true;
+        } else if (pci == 2 && inMulti) {               // consecutive frame
+            if ((bytes[0] & 0x0F) != sn) { inMulti = false; return; }
+            msg.insert(msg.end(), bytes.begin() + 1, bytes.end());
+            sn = (sn + 1) & 0x0F;
+        }
+        if (inMulti && msg.size() >= total) {
+            msg.resize(total);
+            last = msg;
+            inMulti = false;
         }
     };
     for (char c : raw) {
@@ -100,16 +127,50 @@ std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw) {
         else cur += c;
     }
     flush();
-    return best;
+    return last;
 }
 
 std::vector<uint8_t> Elm327::request(const std::string& hexPdu, int timeoutMs) {
     if (!port_.isOpen()) return {};
+    auto pdu = hexu::fromHex(hexPdu);
+    if (pdu.empty()) return {};
+    if (cfg_.readOnly && !isAllowedReadOnly(pdu)) {
+        char b[96];
+        std::snprintf(b, sizeof(b),
+                      "ELM327 read-only: SID 0x%02X refused at transport (not sent).", pdu[0]);
+        Log::instance().error(b);
+        return {};
+    }
     int to = timeoutMs > 0 ? timeoutMs : defaultTimeoutMs_;
+    auto bytes = exchange(hexPdu, to);
+
+    // 7F xx 78 = responsePending. The ELM returns to its prompt shortly after it
+    // and drops the real answer that follows, so re-send the request with the
+    // longest adapter wait instead. Never re-send a SecurityAccess key (27, even
+    // subfunction): a repeat could count as a failed attempt and lock the cluster.
+    auto isPending = [](const std::vector<uint8_t>& r) {
+        return r.size() >= 3 && r[0] == 0x7F && r[2] == 0x78;
+    };
+    bool isKeySend = pdu[0] == 0x27 && pdu.size() > 1 && (pdu[1] & 1) == 0;
+    if (isPending(bytes) && !isKeySend) {
+        at("ATAT0");                                  // adaptive timing off
+        at("ATSTFF");                                 // max wait (~1 s per frame)
+        for (int i = 0; i < kPendingRetries && isPending(bytes); ++i) {
+            Log::instance().info("  7F .. 78 (pending) — re-sending with long timeout…");
+            bytes = exchange(hexPdu, std::max(to, 5000));
+        }
+        at("ATST32");                                 // back to defaults
+        at("ATAT1");
+    }
+    if (isPending(bytes)) { Log::instance().warn("responsePending gave up."); return {}; }
+    return bytes;
+}
+
+std::vector<uint8_t> Elm327::exchange(const std::string& hexPdu, int timeoutMs) {
     std::string line = hexPdu + "\r";
     port_.write(line);
     Log::instance().tx("UDS> " + hexPdu);
-    std::string raw = readUntilPrompt(to);
+    std::string raw = readUntilPrompt(timeoutMs);
 
     std::string up = raw;
     for (auto& c : up) c = std::toupper((unsigned char)c);

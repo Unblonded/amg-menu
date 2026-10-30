@@ -29,9 +29,10 @@ public:
     // Probe the largest block size the ECU will serve (240..16).
     int probeBlockSize();
 
-    // Full 16 KB dump. `progress(done,total)` is called as it advances; `cancel`
-    // is polled to allow the UI to stop. Returns the full buffer, or empty if
-    // aborted/failed. Periodically sends TesterPresent to hold the session.
+    // Full 16 KB dump, read twice and compared. `progress(done,total)` is called
+    // as it advances; `cancel` is polled to allow the UI to stop. Returns the full
+    // buffer, or empty if aborted/failed/mismatched. Periodically sends
+    // TesterPresent to hold the session.
     std::vector<uint8_t> fullRead(std::function<void(int,int)> progress,
                                   const std::atomic<bool>& cancel);
 

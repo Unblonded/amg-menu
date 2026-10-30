@@ -67,8 +67,8 @@ private:
     int                            deviceIdx_   = -1;
     // ELM327
     int                            baud_        = 115200;
-    char                           elmTx_[8]    = "747";
-    char                           elmRx_[8]    = "7CF";
+    char                           elmTx_[8]    = "60A";
+    char                           elmRx_[8]    = "481";
     // OpenPort 2.0 (direct CAN ids, hex)
     char                           opTx_[8]     = "60A";
     char                           opRx_[8]     = "481";

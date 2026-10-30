@@ -17,9 +17,12 @@ CodingAnalyzer::Result CodingAnalyzer::probe(const std::string& targetLabel) {
     // Classify current state.
     if (variants::isAllFF(r.current)) {
         r.stateLabel = "OFF (clean FF)";
-    } else if (const auto* m = variants::match(r.current)) {
-        r.stateLabel = std::string("ON — ") + m->label;
-        r.matchedPreset = m->label;
+    } else if (auto ms = variants::matchAll(r.current); !ms.empty()) {
+        std::string names;
+        for (size_t i = 0; i < ms.size(); ++i) names += (i ? " / " : "") + ms[i]->label;
+        r.stateLabel = "ON — " + names;
+        if (ms.size() > 1) r.stateLabel += " (identical bytes, can't tell apart)";
+        r.matchedPreset = ms.front()->label;
     } else {
         r.stateLabel = "UNRECOGNIZED";
         Log::instance().warn("  0x01D0 holds data matching no known preset. A real "
