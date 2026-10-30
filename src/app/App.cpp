@@ -16,6 +16,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 
 namespace fs = std::filesystem;
 
@@ -266,6 +268,29 @@ void App::startBackup() {
     }, "Full EEPROM backup");
 }
 
+void App::startBackupCoding() {
+    if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
+    std::string swTag = identifiedSw_;
+    std::string dir   = backupDir_;
+    runOnWorker([this, swTag, dir]() {
+        Ic204Backup io(uds_);
+        if (!openForReads(io)) return;
+        auto bytes = io.readBytes(Ic204Backup::kCodingOff, 9);
+        if (bytes.size() != 9) {
+            Log::instance().error("Could not read the 9 bytes at 0x1D0.");
+            return;
+        }
+        std::array<uint8_t, 9> arr{};
+        std::copy(bytes.begin(), bytes.end(), arr.begin());
+        try { fs::create_directories(dir); } catch (...) {}
+        std::string path = Ic204Coding::saveOldBytes(arr, dir, swTag, "saved");
+        if (path.empty()) { Log::instance().error("Failed to save the 9-byte backup."); return; }
+        lastCodingBackupPath_ = path;
+        Log::instance().info("Saved 0x1D0 (9 bytes): " + path);
+    }, "Backup coding (0x1D0, 9 bytes)");
+}
+
 void App::startProbe() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
@@ -284,12 +309,19 @@ void App::startWriteCoding() {
     if (!connected_.load())      { Log::instance().error("Not connected."); return; }
     if (!requireChecklist())     return;
     if (!writeArmed_)            { Log::instance().error("Writing is not armed."); return; }
-    if (lastBackupPath_.empty()) { Log::instance().error("Take a full EEPROM backup before writing."); return; }
+    if (lastBackupPath_.empty() && lastCodingBackupPath_.empty()) {
+        Log::instance().error("Back up 0x1D0 (full EEPROM or the 9 bytes) before writing.");
+        return;
+    }
     if (!coding_.read)           { Log::instance().error("Probe 0x1D0 before writing."); return; }
 
-    std::array<uint8_t, 9> target = variants::table()[targetIdx_].bytes;
+    std::array<uint8_t, 9> target = writeTarget_;
+    std::string label = writeTargetLabel_;
     std::string swTag = identifiedSw_;
     std::string dir   = backupDir_;
+    Log::instance().info("Write target 0x1D0 = " +
+                         hexu::toHex(std::vector<uint8_t>(target.begin(), target.end())) +
+                         (label.empty() ? std::string() : "  (" + label + ")"));
 
     // Pick the key source for this write.
     bool autoKey = useAutoKey_;
@@ -321,6 +353,29 @@ void App::startWriteCoding() {
         CodingAnalyzer an(io);
         coding_ = an.probe(variants::table()[targetIdx_].label);
     }, "Write AMG coding (0x1D0)");
+}
+
+void App::openRestoreDialog() {
+    // Runs on the UI thread (blocks on the native dialog, like the CBF browse).
+    auto picked = filedialog::openFile("Select a saved 0x1D0 backup (.bin)", "bin");
+    if (!picked) return;  // cancelled / no dialog
+    std::ifstream in(*picked, std::ios::binary);
+    if (!in) { Log::instance().error("Could not open " + *picked); return; }
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+    if (buf.size() != 9) {
+        Log::instance().error("Restore file must be exactly 9 bytes (got " +
+                              std::to_string(buf.size()) + "): " + *picked);
+        return;
+    }
+    std::copy(buf.begin(), buf.end(), writeTarget_.begin());
+    std::string name = *picked;
+    auto slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    writeTargetLabel_ = "restore from " + name;
+    writeIsRestore_   = true;
+    writeConfirm_[0]  = 0;
+    ImGui::OpenPopup("Confirm coding write");
 }
 
 // ---------------------------------------------------------------- UI
@@ -573,6 +628,15 @@ void App::drawCodingPanel() {
     } else if (!busy() && !coding_.read) {
         ImGui::TextColored(theme::kMuted, "Run \"Probe coding 0x1D0\" to read the live bytes.");
     }
+
+    // Standalone read-only backup of just the 9 coding bytes.
+    ImGui::Dummy(ImVec2(0, 4));
+    ImGui::BeginDisabled(busy() || !connected_.load() || !vehicleConfirmed_);
+    if (ImGui::Button("Backup 0x1D0 (9 bytes)", ImVec2(200, 28))) startBackupCoding();
+    ImGui::EndDisabled();
+    if (!lastCodingBackupPath_.empty() && !busy())
+        ImGui::TextColored(theme::kGood, "Saved: %s", lastCodingBackupPath_.c_str());
+
     ImGui::Dummy(ImVec2(0, 6));
 }
 
@@ -587,8 +651,10 @@ void App::drawWritePanel() {
                        "written; the old bytes are saved first and the result is read back "
                        "and verified. Keep a charger on the battery.");
 
-    // Preconditions.
-    bool haveBackup = !lastBackupPath_.empty();
+    // Preconditions. A write is allowed once a backup exists this session -
+    // either the full EEPROM dump or at least the 9 coding bytes. Every write
+    // also auto-saves the current bytes immediately before touching the cluster.
+    bool haveBackup = !lastBackupPath_.empty() || !lastCodingBackupPath_.empty();
     bool probed     = coding_.read;
     bool recognized = probed && (coding_.stateLabel.rfind("UNRECOGNIZED", 0) != 0);
     auto req = [](bool ok, const char* label) {
@@ -597,7 +663,7 @@ void App::drawWritePanel() {
     ImGui::Dummy(ImVec2(0, 2));
     req(connected_.load(), "connected");
     req(vehicleConfirmed_, "vehicle checklist ticked");
-    req(haveBackup, "full EEPROM backup taken this session");
+    req(haveBackup, "0x1D0 backed up this session (full EEPROM or the 9 bytes)");
     req(probed, "0x1D0 probed");
     if (probed) req(recognized, "current 0x1D0 is recognized (FF or a known preset)");
 
@@ -620,14 +686,20 @@ void App::drawWritePanel() {
                     haveBackup && probed && recognized;
     ImGui::BeginDisabled(!canWrite);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
-    if (ImGui::Button("Write 0x1D0...", ImVec2(180, 30))) {
-        writeConfirm_[0] = 0;
+    if (ImGui::Button("Write preset 0x1D0...", ImVec2(200, 30))) {
+        writeTarget_      = tgt.bytes;
+        writeTargetLabel_ = tgt.label;
+        writeIsRestore_   = false;
+        writeConfirm_[0]  = 0;
         ImGui::OpenPopup("Confirm coding write");
     }
     ImGui::PopStyleColor();
+    ImGui::SameLine();
+    // Restore writes bytes loaded from a saved file, through the same gated path.
+    if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextColored(theme::kMuted, "target: %s", tgt.label.c_str());
+    ImGui::TextColored(theme::kMuted, "preset: %s", tgt.label.c_str());
 
     drawWriteConfirmModal();
 
@@ -651,15 +723,17 @@ void App::drawWriteConfirmModal() {
     if (!ImGui::BeginPopupModal("Confirm coding write", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
         return;
 
-    const auto& tgt = variants::table()[targetIdx_];
     std::string cur = hexu::toHex(std::vector<uint8_t>(coding_.current.begin(), coding_.current.end()));
-    std::string to  = hexu::toHex(std::vector<uint8_t>(tgt.bytes.begin(), tgt.bytes.end()));
+    std::string to  = hexu::toHex(std::vector<uint8_t>(writeTarget_.begin(), writeTarget_.end()));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
-    ImGui::TextUnformatted("This writes to the instrument cluster.");
+    ImGui::TextUnformatted(writeIsRestore_ ? "This restores saved bytes to the instrument cluster."
+                                           : "This writes to the instrument cluster.");
     ImGui::PopStyleColor();
     ImGui::Dummy(ImVec2(0, 2));
     ImGui::Text("0x1D0 now : %s", cur.c_str());
-    ImGui::Text("will write: %s  (%s)", to.c_str(), tgt.label.c_str());
+    ImGui::Text("will write: %s", to.c_str());
+    if (!writeTargetLabel_.empty())
+        ImGui::TextColored(theme::kMuted, "            %s", writeTargetLabel_.c_str());
     float v = batteryV_.load();
     if (v >= 0.0f && v < 12.2f)
         ImGui::TextColored(theme::kWarn, "Battery %.2f V - a charger is strongly advised.", v);

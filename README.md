@@ -31,6 +31,9 @@ service can ever be written. See **Writing the AMG coding** below.
 - **Probe `0x1D0`**: read the live 9-byte coding window, classify it against a
   table of known display presets, and log exactly which byte offsets differ from
   a chosen target (e.g. `COLOR_3POT_AIR`).
+- **Back up `0x1D0` (9 bytes)**: a read-only one-click save of just the coding
+  window to `ic204_0x1D0_saved_*.bin` (+ `.txt`), separate from a full dump —
+  your undo file for any coding change.
 
 Memory reads need **no security unlock**: backup and probe read straight away,
 so no seed is requested and no key is ever sent. Only if a cluster refuses a
@@ -44,13 +47,17 @@ Writing changes the cluster. The app keeps the risk as small as it can:
 - **Only `0x1D0`, only 9 bytes.** The wire gate in both transports permits a
   single write PDU — `3D 14 10 00 01 D0 09` + 9 bytes — and nothing else, and
   only while writing is armed. A wrong address or length never reaches the bus.
-- **Preconditions.** Connected, vehicle checklist ticked, a full EEPROM backup
-  taken this session, `0x1D0` probed, and the current bytes recognized (cleared
-  `FF` or a known preset). Unrecognized bytes are never overwritten.
+- **Preconditions.** Connected, vehicle checklist ticked, `0x1D0` backed up this
+  session (a full EEPROM backup **or** the standalone 9-byte backup), `0x1D0`
+  probed, and the current bytes recognized (cleared `FF` or a known preset).
+  Unrecognized bytes are never overwritten.
 - **Before/after.** The current 9 bytes are saved to
   `ic204_0x1D0_before_*.bin` first; the new bytes are then written, read back,
   and compared. If the read-back is wrong, the old bytes are written back and
   re-verified.
+- **Restore.** *Restore 0x1D0 from file…* loads a previously saved 9-byte `.bin`
+  (exactly 9 bytes, or it's rejected) and writes it back through the very same
+  gated, armed, read-back-verified path — the way to undo a coding change.
 - **Arming.** You must tick *Arm writing* and type `WRITE` in the confirmation
   dialog. Writing re-locks the cluster (default session) as soon as it finishes,
   and every connect/disconnect starts with writing off again.

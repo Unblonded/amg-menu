@@ -19,7 +19,8 @@ std::array<uint8_t, 9> Ic204Coding::readCoding(bool& ok) {
 }
 
 std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
-                                      const std::string& dir, const std::string& swTag) {
+                                      const std::string& dir, const std::string& swTag,
+                                      const char* kind) {
     std::time_t tt = std::time(nullptr);
     std::tm tm{};
 #if defined(_WIN32)
@@ -31,18 +32,18 @@ std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
     std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d_%02d%02d%02d",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                   tm.tm_hour, tm.tm_min, tm.tm_sec);
-    std::string base = dir + "/ic204_0x1D0_before_" +
+    std::string base = dir + "/ic204_0x1D0_" + std::string(kind ? kind : "before") + "_" +
                        (swTag.empty() ? std::string("dump") : swTag) + "_" + stamp;
     std::ofstream bin(base + ".bin", std::ios::binary);
-    if (!bin) { Log::instance().error("Could not save pre-write bytes: " + base + ".bin"); return {}; }
+    if (!bin) { Log::instance().error("Could not save 0x1D0 bytes: " + base + ".bin"); return {}; }
     bin.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     bin.close();
-    if (!bin) { Log::instance().error("Write failed saving pre-write bytes: " + base + ".bin"); return {}; }
+    if (!bin) { Log::instance().error("Write failed saving 0x1D0 bytes: " + base + ".bin"); return {}; }
     std::ofstream txt(base + ".txt");
     if (txt) {
-        txt << "IC204 AMG coding window (0x01D0), 9 bytes, as read BEFORE a write.\n"
+        txt << "IC204 AMG coding window (0x01D0), 9 bytes.\n"
             << "hex: " << hex9(bytes) << "\n"
-            << "Restore with these exact bytes to undo the change.\n";
+            << "Write these exact bytes back to 0x1D0 to restore this state.\n";
         txt.close();
     }
     return base + ".bin";

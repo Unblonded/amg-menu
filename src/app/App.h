@@ -50,8 +50,10 @@ private:
     void startConnect();
     void startIdentify();
     void startBackup();
+    void startBackupCoding();  // read-only: save just the 9 bytes at 0x1D0
     void startProbe();
     void startWriteCoding();   // the only action that changes the cluster
+    void openRestoreDialog();  // UI thread: pick a saved 9-byte file, then confirm
     void startDisconnect();
     void startDetect();
     void applyDetect();   // UI thread: copy the worker's detection into the settings
@@ -102,6 +104,7 @@ private:
     CbfFile                        cbf_;
     char                           cbfPath_[512] = {0};
     std::string                    lastBackupPath_;
+    std::string                    lastCodingBackupPath_; // standalone 9-byte 0x1D0 backup
     std::vector<uint8_t>           lastDump_;
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
@@ -113,6 +116,12 @@ private:
     char                           unlockDb_[512]  = {0};    // path to UnlockECU db.json
     bool                           useAutoKey_ = true;       // UnlockECU vs manual paste
     char                           writeConfirm_[16] = {0};  // must type WRITE
+    // The bytes the next confirmed write will put at 0x1D0, and a label for it.
+    // Set when opening the confirm dialog: either the selected preset, or the
+    // bytes loaded from a saved file for a restore.
+    std::array<uint8_t, 9>         writeTarget_{};
+    std::string                    writeTargetLabel_;
+    bool                           writeIsRestore_ = false;
     Ic204Coding::Result            lastWrite_;
     bool                           haveWriteResult_ = false;
     std::unique_ptr<ISeedKeyProvider> unlockProvider_;       // built per write

@@ -55,8 +55,11 @@ public:
                        const std::string& dir, const std::string& swTag);
 
     // Save 9 bytes to a timestamped file with a short header. Returns the path.
+    // `kind` tags the filename/header: "before" for a pre-write snapshot (the
+    // default, used by writeCoding) or e.g. "saved" for a standalone backup.
     static std::string saveOldBytes(const std::array<uint8_t, 9>& bytes,
-                                    const std::string& dir, const std::string& swTag);
+                                    const std::string& dir, const std::string& swTag,
+                                    const char* kind = "before");
 
 private:
     std::array<uint8_t, 9> readCoding(bool& ok);
