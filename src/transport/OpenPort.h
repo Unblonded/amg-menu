@@ -2,6 +2,7 @@
 #include "transport/ITransport.h"
 #include "transport/SerialPort.h"
 #include "transport/OpenPortParser.h"
+#include <atomic>
 #include <deque>
 #include <string>
 #include <vector>
@@ -59,7 +60,7 @@ private:
     std::deque<std::string>          textQ_;
     std::deque<std::vector<uint8_t>> frameQ_;
     uint8_t                          rbuf_[512];
-    bool                             channelOpen_ = false;
+    std::atomic<bool>                channelOpen_{false};
     std::string                      filterId_;
     Config                           cfg_;
     int                              responseTimeoutMs_ = 3000;

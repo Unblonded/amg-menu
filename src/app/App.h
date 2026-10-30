@@ -34,6 +34,9 @@ public:
     ~App();
 
     void draw(); // called once per frame
+    // False while a write is running. Quitting then would leave the window frozen
+    // until it finishes, inviting a force-quit in the middle of the write.
+    bool mayClose();
 
 private:
     // ---- panels ----
@@ -53,7 +56,9 @@ private:
     void startBackup();
     void startBackupCoding();  // read-only: save just the 9 bytes at 0x1D0
     void startProbe();
+    void startRehearsal();     // read-only: every check a write would do, then stop
     void startWriteCoding();   // the only action that changes the cluster
+    void expireConfirmations(); // UI thread: un-tick what has gone stale
     void openRestoreDialog();  // UI thread: pick a saved 9-byte file, then confirm
     void startDisconnect();
     void startDetect();
@@ -107,6 +112,8 @@ private:
     // ---- state ----
     std::atomic<bool>              connected_{false};
     bool                           vehicleConfirmed_ = false; // operator safety checklist
+    long long                      vehicleConfirmedAt_ = 0;
+    std::atomic<bool>              linkLost_{false};   // adapter gone while "connected"
     std::string                    identifiedSw_;
     CbfFile                        cbf_;
     char                           cbfPath_[512] = {0};
@@ -114,12 +121,19 @@ private:
     std::string                    lastCodingBackupPath_; // standalone 9-byte 0x1D0 backup
     std::vector<uint8_t>           lastDump_;
     bool                           backupCoversCoding_ = false; // this connection
+    bool                           fullBackup_ = false;         // this connection
     CodingAnalyzer::Result         coding_;
     int                            targetIdx_   = 0; // index into variant table
     char                           backupDir_[512];
 
     // ---- write (AMG coding) ----
     bool                           writeArmed_ = false;      // operator toggled writing on
+    long long                      writeArmedAt_ = 0;
+    std::atomic<bool>              writing_{false};          // a write is in progress
+    // The exact change a passed rehearsal covers. Anything else needs its own.
+    bool                           rehearsed_ = false;
+    std::array<uint8_t, 9>         rehearsedTarget_{};
+    std::array<uint8_t, 9>         rehearsedCurrent_{};
     char                           unlockExe_[512] = {0};    // path to consoleunlockecu
     char                           unlockDb_[512]  = {0};    // path to UnlockECU db.json
     bool                           useAutoKey_ = true;       // UnlockECU vs manual paste

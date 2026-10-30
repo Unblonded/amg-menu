@@ -8,7 +8,6 @@ static double now_seconds() {
 
 Log& Log::instance() {
     static Log inst;
-    if (inst.start_ == 0.0) inst.start_ = now_seconds();
     return inst;
 }
 

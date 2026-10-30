@@ -55,7 +55,9 @@ public:
     // An all-zero seed means "already unlocked": no key is sent. After any key
     // that wasn't accepted, including one that got no answer, further attempts
     // are refused for kKeyLockoutMs so repeated wrong keys can't run up the
-    // cluster's failed-attempt counter.
+    // cluster's failed-attempt counter. A key that can't be right (all one byte,
+    // or the one just used, against a new seed) is never sent. TesterPresent keeps
+    // the session open while the provider works, however long it takes.
     bool securityAccess(uint8_t seedSub, uint8_t keySub, int providerLevel,
                         const std::string& sw);
 
@@ -66,9 +68,11 @@ private:
     void     startKeyLockout();
 
     static constexpr long long kKeyLockoutMs = 10 * 60 * 1000;
+    static constexpr int       kKeepAliveMs  = 2000;
 
     ITransport*        t_        = nullptr;
     ISeedKeyProvider*  provider_ = nullptr;
     long long          keyLockoutUntilMs_ = 0;    // wall clock: survives a restart
     std::string        lockoutFile_;
+    std::optional<std::array<uint8_t, 8>> lastSeed_, lastKey_;
 };

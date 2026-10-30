@@ -8,10 +8,19 @@
 // panel and the worker can't disagree. Pure logic: nothing here talks to a car.
 namespace writegate {
 
-// At the adapter (OBD pin 16). Below the floor a cluster can reset mid-write;
-// above the ceiling something is wrong with the supply (a jump pack, say).
-constexpr float kMinVolts = 12.2f;
+// At the adapter (OBD pin 16). With the ignition on, a battery alone sits below
+// the floor, so this measures that a charger really is connected rather than
+// taking the checklist's word for it. Above the ceiling something is wrong with
+// the supply (a jump pack, say).
+constexpr float kMinVolts = 12.8f;
 constexpr float kMaxVolts = 15.5f;
+
+// How long a confirmation stays good: the car may not be as it was when ticked.
+constexpr long long kArmTtlMs       = 2 * 60 * 1000;
+constexpr long long kChecklistTtlMs = 15 * 60 * 1000;
+inline bool expired(long long nowMs, long long sinceMs, long long ttlMs) {
+    return nowMs - sinceMs >= ttlMs;
+}
 
 // Unknown (negative) is not OK: a reading that can't be taken proves nothing.
 inline bool voltsOk(float v) { return v >= kMinVolts && v <= kMaxVolts; }
@@ -21,12 +30,16 @@ struct State {
     bool  checklist          = false;
     bool  swIdentified       = false; // this connection
     bool  backupCoversCoding = false; // this connection, and 0x1D0 was really read
+    bool  fullBackup         = false; // this connection, a full-EEPROM read
+    bool  rehearsed          = false; // a dry run passed for this exact change
     bool  probed             = false;
     bool  currentRecognized  = false;
     bool  addressesCluster   = false;
+    bool  adapterCanWrite    = false;
     float volts              = -1.0f;
     bool  armed              = false;
-    bool  restore            = false; // restore may replace unrecognized bytes
+    bool  restore            = false; // recovery: fewer steps, and may replace
+                                      // unrecognized bytes
 };
 
 // What stops a write right now; nullptr if nothing does.
@@ -34,14 +47,20 @@ inline const char* blocker(const State& s) {
     if (!s.connected)          return "Not connected.";
     if (!s.checklist)          return "Confirm the vehicle checklist first.";
     if (!s.addressesCluster)   return "Writing needs the cluster's CAN ids (60A/481).";
+    if (!s.adapterCanWrite)    return "Writing needs an OpenPort 2.0: an ELM327 can't be trusted "
+                                      "to send it intact.";
     if (!s.swIdentified)       return "Identify the SW on this connection first.";
     if (!s.backupCoversCoding) return "Back up 0x1D0 on this connection first (a partial backup "
                                       "that skipped 0x1D0 doesn't count).";
+    if (!s.fullBackup && !s.restore)
+                               return "Take a full EEPROM backup on this connection first.";
     if (!s.probed)             return "Probe 0x1D0 first.";
     if (!s.currentRecognized && !s.restore)
                                return "0x1D0 holds unrecognized bytes; only a restore can replace them.";
-    if (!voltsOk(s.volts))     return "Battery must read 12.2-15.5 V at the adapter (connect a "
+    if (!voltsOk(s.volts))     return "Battery must read 12.8-15.5 V at the adapter (connect a "
                                       "charger; ignition on).";
+    if (!s.rehearsed && !s.restore)
+                               return "Rehearse this write first.";
     if (!s.armed)              return "Writing is not armed.";
     return nullptr;
 }

@@ -67,14 +67,12 @@ std::string Ic204Coding::saveOldBytes(const std::array<uint8_t, 9>& bytes,
                        (swTag.empty() ? std::string("dump") : swTag) + "_" + stampNow();
     std::string bin = safefile::freshPath(base, ".bin");
     if (!safefile::writeNew(bin, bytes.data(), bytes.size())) return {};
-    std::ofstream txt(bin.substr(0, bin.size() - 4) + ".txt");
-    if (txt) {
-        txt << "IC204 AMG coding window (0x01D0), 9 bytes.\n"
-            << "sw:  " << (swTag.empty() ? std::string("(not identified)") : swTag) << "\n"
-            << "hex: " << hex9(bytes) << "\n"
-            << "Write these exact bytes back to 0x1D0 to restore this state.\n";
-        txt.close();
-    }
+    std::string txt = "IC204 AMG coding window (0x01D0), 9 bytes.\n"
+                      "sw:  " + (swTag.empty() ? std::string("(not identified)") : swTag) + "\n"
+                      "hex: " + hex9(bytes) + "\n"
+                      "Write these exact bytes back to 0x1D0 to restore this state.\n";
+    safefile::writeNew(bin.substr(0, bin.size() - 4) + ".txt",
+                       reinterpret_cast<const uint8_t*>(txt.data()), txt.size());
     return bin;
 }
 
@@ -139,7 +137,7 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
         return finish(r, S::AbortedOldBackupFailed,
                       "Could not save the pre-write bytes - refusing to write.", req);
     Log::instance().good("  pre-write bytes saved: " + r.oldBytesPath);
-    if (!journal(req.dir, "write: sw " + req.swTag + "  " + hex9(r.before) + " -> " +
+    if (!journal(req.dir, std::string(req.dryRun ? "rehearsal" : "write") + ": sw " + req.swTag + "  " + hex9(r.before) + " -> " +
                           hex9(req.target) + "  old bytes in " + r.oldBytesPath))
         return finish(r, S::AbortedOldBackupFailed,
                       "Could not record the write in the journal - refusing to write.", req);
@@ -150,6 +148,12 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
             return finish(r, S::AbortedInterlock, "Write stopped before sending: " + stop, req);
     }
 
+    if (req.dryRun) {
+        r.after = r.before;
+        return finish(r, S::Rehearsed, "Rehearsal passed: every check before the write succeeded, "
+                                       "and nothing was written.", req);
+    }
+
     std::vector<uint8_t> tgt(req.target.begin(), req.target.end());
     Log::instance().info("  writing 0x1D0 <- " + hex9(req.target));
     auto w = uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, tgt);
@@ -158,6 +162,13 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
     // Whatever the reply said, only the bytes themselves show what happened.
     sleepMs(req.settleMs);
     auto after = readStable(kPostWriteReads, req.settleMs);
+    // Unchanged isn't final unless the cluster said no: it may have accepted the
+    // write and still be serving the old bytes while the EEPROM is busy.
+    bool refused = !w.ok && w.nrc != 0;
+    for (int i = 0; !refused && after && *after == r.before && i < kPostWriteReads; ++i) {
+        sleepMs(req.settleMs);
+        after = readStable(kPreWriteReads, req.settleMs);
+    }
     if (!after)
         return finish(r, S::VerifyUnknown,
                       "WRITE STATE UNKNOWN: the write was sent (" + (w.ok ? std::string("7D") : why) +
@@ -191,7 +202,11 @@ Ic204Coding::Result Ic204Coding::writeCoding(const Request& req) {
         uds_.writeMemoryByAddress(ITransport::kCodingWriteAddr, old);
         sleepMs(req.settleMs);
         auto check = readStable(kPostWriteReads, req.settleMs);
-        if (!check) continue;
+        if (!check)                       // never a second write on a guess
+            return finish(r, S::VerifyUnknown,
+                          "WRITE STATE UNKNOWN: the restore was sent but 0x1D0 can't be read "
+                          "back. Keep the ignition on and the charger connected, reconnect, and "
+                          "probe. Old bytes are in " + r.oldBytesPath + ".", req);
         r.after = *check;
         if (r.after == r.before)
             return finish(r, S::VerifyFailedRestored,

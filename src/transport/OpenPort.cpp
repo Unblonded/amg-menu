@@ -11,6 +11,7 @@ static long long nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 static void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+static constexpr int kMaxFlowWaits = 10;
 
 // ---------------------------------------------------------------- open/close
 
@@ -184,7 +185,9 @@ void OpenPort::transmit(const std::vector<uint8_t>& data) {
         idx += n;
         sendFrame(cf);
         sn = (sn + 1) & 0x0F;
+        // ISO 15765-2: a reserved STmin means use the longest, not none at all.
         if (stmin > 0 && stmin <= 127) sleepMs(stmin);
+        else if (stmin > 0xF9 || (stmin > 127 && stmin < 0xF1)) sleepMs(127);
         if (idx < data.size() && bs != 0 && ++sent == bs) {
             if (!waitFlowControl(bs, stmin)) return;
             sent = 0;
@@ -194,6 +197,7 @@ void OpenPort::transmit(const std::vector<uint8_t>& data) {
 
 bool OpenPort::waitFlowControl(int& bs, int& stmin) {
     long long deadline = nowMs() + 1000;
+    int waits = 0;
     while (true) {
         auto f = nextFrame(deadline);
         if (f.empty()) { Log::instance().error("No Flow Control (30) after FF."); return false; }
@@ -203,6 +207,7 @@ bool OpenPort::waitFlowControl(int& bs, int& stmin) {
             stmin = f.size() > 2 ? f[2] : 0;
             return true;
         } else if (pci == 0x31) {        // wait
+            if (++waits > kMaxFlowWaits) { Log::instance().error("Too many Flow Control waits."); return false; }
             deadline = nowMs() + 1000;
             continue;
         } else if (pci == 0x32) {
@@ -230,8 +235,9 @@ std::vector<uint8_t> OpenPort::receiveMessage(long long deadlineMs) {
             uint8_t fc[8] = {0x30, 0, 0, 0, 0, 0, 0, 0};
             sendFrame(fc);
             int sn = 1;
+            long long frameDeadline = nowMs() + 5000;     // for the whole message
             while (got < total) {
-                auto cf = nextFrame(nowMs() + 1000);
+                auto cf = nextFrame(std::min(frameDeadline, nowMs() + 1000));
                 if (cf.empty()) { Log::instance().error("Missing consecutive frame."); return {}; }
                 if ((cf[0] & 0xF0) != 0x20) continue;
                 // a lost/duplicated frame would otherwise shift data silently
@@ -284,7 +290,7 @@ void OpenPort::pumpOnce(int timeoutMs) {
 void OpenPort::handlePacket(const OpenPortParser::Item& p) {
     if (p.channel != 5 || p.type != 0) return;
     const auto& pl = p.payload;
-    if (pl.size() < 8) return;
+    if (pl.size() < 9) return;
     uint32_t id = ((uint32_t)pl[4] << 24) | ((uint32_t)pl[5] << 16) |
                   ((uint32_t)pl[6] << 8) | (uint32_t)pl[7];
     if ((id & 0x1FFFFFFF) != (uint32_t)cfg_.rxId) return;

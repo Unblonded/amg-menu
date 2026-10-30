@@ -29,6 +29,9 @@
 //      add to what is already unknown.
 //  11. check the neighbouring bytes were left alone, and journal the outcome.
 //
+// A rehearsal (Request::dryRun) runs steps 1-7 for real and stops there, so a
+// cluster or setup that would make the write fail shows up with nothing at stake.
+//
 // SecurityAccess (levels 9 and 13) and the transport's write-enable must already
 // be set up by the caller; the transport additionally refuses any 3D write that
 // is not exactly this window with a recognized value.
@@ -50,12 +53,14 @@ public:
         // Called immediately before the write. Non-empty = the reason to stop.
         std::function<std::string()> interlock;
         int         settleMs = 300;                // wait between read-back attempts
+        bool        dryRun   = false;              // stop before sending anything
     };
 
     struct Result {
         enum class Status {
             Ok,                       // written and read back equal to target
             NothingToDo,              // already equal to target
+            Rehearsed,                // dry run: every check passed, nothing written
             AbortedBadTarget,         // target is not FF and not a known preset
             AbortedSignature,         // 0x1C0 check failed
             AbortedReadCurrent,       // couldn't read the bytes reliably
@@ -74,7 +79,10 @@ public:
         std::array<uint8_t, 9> after{};        // read-back after the write
         std::string            oldBytesPath;   // where the pre-write bytes were saved
         std::string            message;
-        bool ok() const { return status == Status::Ok || status == Status::NothingToDo; }
+        bool ok() const {
+            return status == Status::Ok || status == Status::NothingToDo ||
+                   status == Status::Rehearsed;
+        }
     };
 
     Ic204Coding(UdsClient& uds, Ic204Backup& io) : uds_(uds), io_(io) {}
@@ -89,13 +97,14 @@ public:
                                     const std::string& dir, const std::string& swTag,
                                     const char* kind = "before");
 
+    // Two reads in a row that agree, so a late reply can't pass for the answer.
+    std::optional<std::array<uint8_t, 9>> readStable(int attempts, int delayMs);
+
 private:
     static constexpr int kPreWriteReads  = 4;
     static constexpr int kPostWriteReads = 12;   // ~3 s at the default settle time
     static constexpr int kRestoreTries   = 2;    // matches ITransport::kWriteBudget - 1
 
-    // Two reads in a row that agree, so a late reply can't pass for the answer.
-    std::optional<std::array<uint8_t, 9>> readStable(int attempts, int delayMs);
     // The bytes around the window: 0x1C0-0x1CF and 0x1D9-0x1DF.
     std::optional<std::vector<uint8_t>> readNeighbours();
     Result finish(Result r, Result::Status status, const std::string& message, const Request& req);

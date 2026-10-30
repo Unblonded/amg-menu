@@ -26,6 +26,15 @@ static long long nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+namespace {
+// Back to the default session on every way out, so no action leaves the cluster
+// unlocked or in a diagnostic session.
+struct Relock {
+    UdsClient& uds;
+    ~Relock() { uds.enterDefaultSession(); }
+};
+} // namespace
+
 App::App() {
     std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", exepath::dir().c_str());
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
@@ -54,6 +63,7 @@ void App::pollVoltage() {
         } else if (!wasConnected || nowMs() >= next) {
             ITransport* t = active_.load();
             auto v = t ? t->batteryVoltage() : std::nullopt;
+            if (t && !t->isConnected()) linkLost_.store(true);
             if (connected_.load()) batteryV_.store(v ? static_cast<float>(*v) : -1.0f);
             next = nowMs() + 3000;
             wasConnected = true;
@@ -102,15 +112,9 @@ std::optional<std::array<uint8_t, 8>> App::onKeyRequest(const SeedKeyRequest& re
     kx_.pending   = true;
     kx_.answered  = false;
     kx_.cancelled = false;
-    // Pasting a key takes longer than the cluster's ~5 s session timeout; keep
-    // the diagnostic session alive meanwhile or it drops back to the default
-    // session and the key is refused.
-    while (!kx_.cv.wait_for(lk, std::chrono::seconds(2),
-                            [this]{ return kx_.answered || kx_.cancelled || cancel_.load(); })) {
-        lk.unlock();
-        uds_.testerPresent();
-        lk.lock();
-    }
+    // Polled as well as notified: cancel_ is set without taking this lock.
+    while (!kx_.answered && !kx_.cancelled && !cancel_.load())
+        kx_.cv.wait_for(lk, std::chrono::milliseconds(200));
     kx_.pending = false;
     if (!kx_.answered) return std::nullopt;
     return kx_.key;
@@ -155,11 +159,14 @@ bool App::requireChecklist() const {
 void App::resetConnectionState() {
     vehicleConfirmed_   = false;
     writeArmed_         = false;
+    rehearsed_          = false;
+    linkLost_.store(false);
     identifiedSw_.clear();
     lastBackupPath_.clear();
     lastCodingBackupPath_.clear();
     lastDump_.clear();
     backupCoversCoding_ = false;
+    fullBackup_         = false;
     coding_             = {};
     haveWriteResult_    = false;
 }
@@ -167,17 +174,40 @@ void App::resetConnectionState() {
 writegate::State App::writeState(bool restore) const {
     ITransport* t = active_.load();
     writegate::State s;
-    s.connected          = connected_.load();
+    s.connected          = connected_.load() && !linkLost_.load() && t && t->isConnected();
     s.checklist          = vehicleConfirmed_;
     s.swIdentified       = !identifiedSw_.empty();
     s.backupCoversCoding = backupCoversCoding_;
+    s.fullBackup         = fullBackup_;
+    s.rehearsed          = rehearsed_ && rehearsedCurrent_ == coding_.current &&
+                           rehearsedTarget_ == variants::table()[targetIdx_].bytes;
     s.probed             = coding_.read;
     s.currentRecognized  = coding_.read && variants::isRecognized(coding_.current);
     s.addressesCluster   = t && t->targetsCluster();
+    s.adapterCanWrite    = t && t->supportsWrite();
     s.volts              = batteryV_.load();
     s.armed              = writeArmed_;
     s.restore            = restore;
     return s;
+}
+
+void App::expireConfirmations() {
+    if (busy()) return;
+    long long now = nowMs();
+    if (writeArmed_ && writegate::expired(now, writeArmedAt_, writegate::kArmTtlMs)) {
+        writeArmed_ = false;
+        Log::instance().warn("Writing was armed for 2 minutes without a write - disarmed.");
+    }
+    if (vehicleConfirmed_ && writegate::expired(now, vehicleConfirmedAt_, writegate::kChecklistTtlMs)) {
+        vehicleConfirmed_ = false;
+        Log::instance().warn("Vehicle checklist is 15 minutes old - check the car and tick it again.");
+    }
+}
+
+bool App::mayClose() {
+    if (!writing_.load()) return true;
+    Log::instance().warn("A write is in progress - the app will stay open until it finishes.");
+    return false;
 }
 
 void App::startConnect() {
@@ -277,6 +307,7 @@ void App::startIdentify() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
     runOnWorker([this]() {
+        Relock relock{uds_};
         uds_.enterExtendedSession();
         identifiedSw_ = readSwId();
         if (identifiedSw_.empty()) {
@@ -293,7 +324,10 @@ void App::startIdentify() {
 void App::startBackup() {
     if (!connected_.load()) { Log::instance().error("Not connected."); return; }
     if (!requireChecklist()) return;
-    runOnWorker([this]() {
+    std::string swTag = identifiedSw_;
+    std::string dir   = backupDir_;
+    runOnWorker([this, swTag, dir]() {
+        Relock relock{uds_};
         Ic204Backup io(uds_);
         if (!openForReads(io)) return;
         progDone_.store(0); progTotal_.store(Ic204Backup::kEepromSize);
@@ -301,10 +335,13 @@ void App::startBackup() {
             [this](int d, int t){ progDone_.store(d); progTotal_.store(t); },
             cancel_);
         if (dump.empty()) { Log::instance().warn("Backup produced no data."); return; }
-        try { fs::create_directories(backupDir_); } catch (...) {}
-        std::string path = Ic204Backup::saveDump(dump, backupDir_, identifiedSw_);
+        try { fs::create_directories(dir); } catch (...) {}
+        std::string path = Ic204Backup::saveDump(dump, dir, swTag);
         // A partial backup can skip 0x1D0, and a failed save holds nothing.
-        if (!path.empty() && dump.covers(Ic204Backup::kCodingOff, 9)) backupCoversCoding_ = true;
+        if (!path.empty() && dump.covers(Ic204Backup::kCodingOff, 9)) {
+            backupCoversCoding_ = true;
+            fullBackup_         = true;
+        }
         lastDump_       = std::move(dump.data);
         lastBackupPath_ = path;
     }, "Full EEPROM backup");
@@ -316,17 +353,17 @@ void App::startBackupCoding() {
     std::string swTag = identifiedSw_;
     std::string dir   = backupDir_;
     runOnWorker([this, swTag, dir]() {
+        Relock relock{uds_};
         Ic204Backup io(uds_);
         if (!openForReads(io)) return;
-        auto bytes = io.readBytes(Ic204Backup::kCodingOff, 9);
-        if (bytes.size() != 9) {
-            Log::instance().error("Could not read the 9 bytes at 0x1D0.");
+        Ic204Coding coder(uds_, io);
+        auto bytes = coder.readStable(4, 50);     // an undo file must not hold a late reply
+        if (!bytes) {
+            Log::instance().error("Could not read the 9 bytes at 0x1D0 reliably.");
             return;
         }
-        std::array<uint8_t, 9> arr{};
-        std::copy(bytes.begin(), bytes.end(), arr.begin());
         try { fs::create_directories(dir); } catch (...) {}
-        std::string path = Ic204Coding::saveOldBytes(arr, dir, swTag, "saved");
+        std::string path = Ic204Coding::saveOldBytes(*bytes, dir, swTag, "saved");
         if (path.empty()) { Log::instance().error("Failed to save the 9-byte backup."); return; }
         lastCodingBackupPath_ = path;
         backupCoversCoding_   = true;
@@ -339,11 +376,60 @@ void App::startProbe() {
     if (!requireChecklist()) return;
     std::string target = variants::table()[targetIdx_].label;
     runOnWorker([this, target]() {
+        Relock relock{uds_};
         Ic204Backup io(uds_);
         if (!openForReads(io)) return;
         CodingAnalyzer an(io);
         coding_ = an.probe(target);
     }, "Probe coding (0x1D0)");
+}
+
+void App::startRehearsal() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    writegate::State s = writeState(false);
+    s.rehearsed = s.armed = true;             // the two things a rehearsal leads to
+    if (const char* why = writegate::blocker(s)) { Log::instance().error(why); return; }
+    if (useAutoKey_) {
+        std::error_code ec;
+        if (!fs::is_regular_file(unlockExe_, ec) || !fs::is_regular_file(unlockDb_, ec)) {
+            Log::instance().error("The UnlockECU console or db.json path doesn't point at a file.");
+            return;
+        }
+    }
+
+    Ic204Coding::Request req;
+    req.target          = variants::table()[targetIdx_].bytes;
+    req.expectedCurrent = coding_.current;
+    req.dir             = backupDir_;
+    req.swTag           = identifiedSw_;
+    req.dryRun          = true;
+    rehearsed_          = false;
+    runOnWorker([this, req]() mutable {
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Rehearsal stopped: no active transport."); return; }
+        Relock relock{uds_};
+        uds_.enterExtendedSession();
+        if (std::string sw = readSwId(); sw != req.swTag) {
+            Log::instance().error("Rehearsal stopped: the cluster now reports SW '" + sw +
+                                  "', not " + req.swTag + ".");
+            return;
+        }
+        req.interlock = [t]() -> std::string {
+            auto v = t->batteryVoltage();
+            if (v && writegate::voltsOk(static_cast<float>(*v))) return {};
+            return "battery outside 12.8-15.5 V, or no reading.";
+        };
+        Ic204Backup io(uds_);
+        Ic204Coding coder(uds_, io);
+        try { fs::create_directories(req.dir); } catch (...) {}
+        lastWrite_ = coder.writeCoding(req);      // writes stay off at the wire throughout
+        haveWriteResult_ = true;
+        if (lastWrite_.status == Ic204Coding::Result::Status::Rehearsed) {
+            rehearsedTarget_  = req.target;
+            rehearsedCurrent_ = req.expectedCurrent;
+            rehearsed_        = true;
+        }
+    }, "Rehearse write (sends no write)");
 }
 
 void App::startWriteCoding() {
@@ -354,9 +440,12 @@ void App::startWriteCoding() {
         Log::instance().error(why);
         return;
     }
-    if (useAutoKey_ && (!unlockExe_[0] || !unlockDb_[0])) {
-        Log::instance().error("Set the UnlockECU console and db.json paths first.");
-        return;
+    if (useAutoKey_) {
+        std::error_code ec;
+        if (!fs::is_regular_file(unlockExe_, ec) || !fs::is_regular_file(unlockDb_, ec)) {
+            Log::instance().error("The UnlockECU console or db.json path doesn't point at a file.");
+            return;
+        }
     }
 
     Ic204Coding::Request req;
@@ -372,11 +461,14 @@ void App::startWriteCoding() {
                          (label.empty() ? std::string() : "  (" + label + ")"));
 
     writeArmed_ = false;   // one arming, one write attempt, whatever happens next
+    rehearsed_  = false;   // and one rehearsal
+    writing_.store(true);
 
     // Pick the key source for this write.
     bool autoKey = useAutoKey_;
     std::string exe = unlockExe_, db = unlockDb_;
     runOnWorker([this, req, autoKey, exe, db, probeTarget]() mutable {
+        struct Done { std::atomic<bool>& f; ~Done() { f.store(false); } } done{writing_};
         ITransport* t = active_.load();
         if (!t) { Log::instance().error("Write aborted: no active transport."); return; }
 
@@ -406,9 +498,7 @@ void App::startWriteCoding() {
 
         Ic204Backup io(uds_);
         {
-            // Back to the default session on every way out of this block, so a
-            // failed attempt doesn't leave the cluster unlocked.
-            struct Relock { UdsClient& u; ~Relock(){ u.enterDefaultSession(); } } relock{uds_};
+            Relock relock{uds_};
 
             // Same cluster as the one everything above was checked against?
             uds_.enterExtendedSession();
@@ -442,6 +532,11 @@ void App::openRestoreDialog() {
     // Runs on the UI thread (blocks on the native dialog, like the CBF browse).
     auto picked = filedialog::openFile("Select a saved 0x1D0 backup (.bin)", "bin");
     if (!picked) return;  // cancelled / no dialog
+    std::error_code sizeEc;
+    if (auto size = fs::file_size(*picked, sizeEc); sizeEc || size != 9) {
+        Log::instance().error("Restore file must be exactly 9 bytes: " + *picked);
+        return;
+    }
     std::ifstream in(*picked, std::ios::binary);
     if (!in) { Log::instance().error("Could not open " + *picked); return; }
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
@@ -497,10 +592,12 @@ void App::drawHeaderBar() {
             ImGui::TextColored(col, "Battery %5.2f V", v);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Measured by the adapter at OBD pin 16, every 3 s.\n"
-                                  "Below 12.2 V: connect a charger before reading.");
+                                  "Below 12.2 V: connect a charger before reading.\n"
+                                  "Writing needs 12.8-15.5 V.");
         }
         ImGui::SameLine(0, 24);
-        ImGui::TextColored(theme::kGood, "* connected");
+        if (linkLost_.load()) ImGui::TextColored(theme::kError, "LINK LOST - disconnect");
+        else ImGui::TextColored(theme::kGood, "* connected");
     } else {
         ImGui::TextColored(theme::kMuted, "o offline");
     }
@@ -642,8 +739,9 @@ void App::drawCbfPanel() {
 void App::drawActionsPanel() {
     sectionTitle("Actions  (read-only)");
     ImGui::BeginDisabled(busy());
-    ImGui::Checkbox("Vehicle stationary, engine off, ignition on,\n"
-                    "battery charger connected", &vehicleConfirmed_);
+    if (ImGui::Checkbox("Vehicle stationary, engine off, ignition on,\n"
+                        "battery charger connected", &vehicleConfirmed_))
+        vehicleConfirmedAt_ = nowMs();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(busy() || !connected_.load() || !vehicleConfirmed_);
     if (ImGui::Button("Full EEPROM backup", ImVec2(180, 34))) startBackup();
@@ -651,8 +749,10 @@ void App::drawActionsPanel() {
     if (ImGui::Button("Probe coding 0x1D0", ImVec2(180, 34))) startProbe();
     ImGui::EndDisabled();
 
+    ImGui::BeginDisabled(busy());
     ImGui::SetNextItemWidth(250);
     ImGui::InputText("backup folder", backupDir_, sizeof(backupDir_));
+    ImGui::EndDisabled();
 
     if (busy()) {
         int d = progDone_.load(), t = progTotal_.load();
@@ -750,11 +850,13 @@ void App::drawWritePanel() {
     req(ws.connected, "connected");
     req(ws.checklist, "vehicle checklist ticked");
     req(ws.addressesCluster, "talking to the cluster (CAN ids 60A/481)");
+    req(ws.adapterCanWrite, "adapter is an OpenPort 2.0");
     req(ws.swIdentified, "SW identified on this connection");
-    req(ws.backupCoversCoding, "0x1D0 backed up on this connection (full EEPROM or the 9 bytes)");
+    req(ws.fullBackup, "full EEPROM backup on this connection");
     req(ws.probed, "0x1D0 probed");
     if (ws.probed) req(ws.currentRecognized, "current 0x1D0 is recognized (FF or a known preset)");
-    req(writegate::voltsOk(ws.volts), "battery 12.2-15.5 V at the adapter");
+    req(writegate::voltsOk(ws.volts), "battery 12.8-15.5 V at the adapter (charger on)");
+    req(ws.rehearsed, "write rehearsed for this preset");
 
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::Checkbox("Use UnlockECU console for the key", &useAutoKey_);
@@ -768,7 +870,16 @@ void App::drawWritePanel() {
     }
 
     ImGui::Dummy(ImVec2(0, 4));
-    ImGui::Checkbox("Arm writing (one write; re-arm for the next)", &writeArmed_);
+    writegate::State ds = ws;
+    ds.rehearsed = ds.armed = true;
+    ImGui::BeginDisabled(!idle || writegate::blocker(ds) != nullptr);
+    if (ImGui::Button("Rehearse (sends no write)", ImVec2(200, 28))) startRehearsal();
+    ImGui::EndDisabled();
+    ImGui::TextColored(theme::kMuted, "Runs every check a write would, then stops.");
+
+    ImGui::Dummy(ImVec2(0, 4));
+    if (ImGui::Checkbox("Arm writing (one write; lapses after 2 minutes)", &writeArmed_))
+        writeArmedAt_ = nowMs();
 
     const auto& tgt = variants::table()[targetIdx_];
     ws.armed = writeArmed_;
@@ -959,6 +1070,7 @@ void App::drawKeyModal() {
 
 void App::draw() {
     if (detectReady_.exchange(false)) applyDetect();
+    expireConfirmations();
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);

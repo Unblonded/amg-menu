@@ -41,7 +41,11 @@ int main() {
 
     App app;
 
-    while (!glfwWindowShouldClose(win)) {
+    while (true) {
+        if (glfwWindowShouldClose(win)) {
+            if (app.mayClose()) break;
+            glfwSetWindowShouldClose(win, GLFW_FALSE);
+        }
         glfwPollEvents();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();

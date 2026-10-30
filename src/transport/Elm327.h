@@ -28,6 +28,10 @@ public:
     bool isConnected() const override { return port_.isOpen(); }
     const char* name() const override { return "ELM327"; }
     bool targetsCluster() const override;
+    // The coding write is 16 bytes, so it needs ISO-TP on the way out. Genuine
+    // ELM327s refuse that and clones vary, some cutting the message short, so a
+    // write is never trusted to this adapter. Reads and backups are fine.
+    bool supportsWrite() const override { return false; }
     // "ATRV" -> e.g. "12.6V".
     std::optional<double> batteryVoltage() override;
 
@@ -54,7 +58,8 @@ private:
     std::string readUntilPrompt(int timeoutMs);
     // One request/response round trip (no pending handling).
     std::vector<uint8_t> exchange(const std::string& hexPdu, int timeoutMs);
-    static std::vector<uint8_t> parseHexResponse(const std::string& raw);
+    // Frames from any CAN id but `rxId` are ignored.
+    static std::vector<uint8_t> parseHexResponse(const std::string& raw, const std::string& rxId);
 
     SerialPort  port_;
     // Serialises request()/batteryVoltage() from the worker and the voltage

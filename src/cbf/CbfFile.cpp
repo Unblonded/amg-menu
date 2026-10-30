@@ -1,9 +1,12 @@
 #include "cbf/CbfFile.h"
 #include "util/Log.h"
+#include <filesystem>
 #include <fstream>
 #include <cctype>
 #include <algorithm>
 #include <unordered_set>
+
+static constexpr std::uintmax_t kMaxBytes = 256u * 1024 * 1024;
 
 static bool isPrintable(uint8_t c) { return c >= 0x20 && c < 0x7F; }
 
@@ -51,6 +54,13 @@ bool CbfFile::load(const std::string& path) {
     info_ = Info{};
     info_.path = path;
 
+    // Loaded on the UI thread, so a wrong pick mustn't exhaust memory.
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > kMaxBytes) {
+        Log::instance().error("CBF: cannot open " + path + " (missing, or over 256 MB).");
+        return false;
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         Log::instance().error("CBF: cannot open " + path);

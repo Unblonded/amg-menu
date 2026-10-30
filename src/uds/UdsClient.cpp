@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <chrono>
 #include <fstream>
+#include <future>
 
 static long long nowMs() {
     using namespace std::chrono;
@@ -69,7 +70,10 @@ void UdsClient::startKeyLockout() {
 
 bool UdsClient::enterExtendedSession() {
     auto r = transact("1003");
-    if (r.ok && r.sid == 0x50) { Log::instance().good("Extended session (50 03)."); return true; }
+    if (r.ok && r.sid == 0x50 && !r.data.empty() && r.data[0] == 0x03) {
+        Log::instance().good("Extended session (50 03).");
+        return true;
+    }
     Log::instance().warn("Extended session request not granted - continuing.");
     return false;
 }
@@ -82,7 +86,13 @@ void UdsClient::enterDefaultSession() {
 UdsClient::Response UdsClient::readDataByIdentifier(uint16_t did) {
     char buf[8];
     std::snprintf(buf, sizeof(buf), "22%04X", did);
-    return transact(buf);
+    auto r = transact(buf);
+    // The reply echoes the DID; another DID's late reply isn't this answer.
+    if (r.ok && (r.data.size() < 2 || r.data[0] != (did >> 8) || r.data[1] != (did & 0xFF))) {
+        r.ok = false;
+        r.note = "wrong DID echoed";
+    }
+    return r;
 }
 
 UdsClient::Response UdsClient::readMemoryByAddress(uint32_t address, uint8_t length) {
@@ -135,28 +145,54 @@ bool UdsClient::securityAccess(uint8_t seedSub, uint8_t keySub, int providerLeve
         Log::instance().error("SecurityAccess: seed refused (" + sr.note + ")." +
                               (sr.nrc == 0x37 ? " The cluster wants a delay - wait ~10 min "
                                                 "with ignition on, then retry." : ""));
+        if (sr.nrc == 0x36 || sr.nrc == 0x37) startKeyLockout();
         return false;
     }
-    if (sr.sid != 0x67 || sr.data.size() < 1 + 8 || sr.data[0] != seedSub) {
+    if (sr.sid != 0x67 || sr.data.size() != 1 + 8 || sr.data[0] != seedSub) {
         Log::instance().error("SecurityAccess: unexpected seed response.");
         return false;
     }
     SeedKeyRequest kr;
     kr.level = providerLevel;
     kr.sw    = sw;
-    bool zeroSeed = true;
-    for (int i = 0; i < 8; ++i) { kr.seed[i] = sr.data[1 + i]; if (kr.seed[i]) zeroSeed = false; }
+    bool zeroSeed = true, ffSeed = true;
+    for (int i = 0; i < 8; ++i) {
+        kr.seed[i] = sr.data[1 + i];
+        if (kr.seed[i])         zeroSeed = false;
+        if (kr.seed[i] != 0xFF) ffSeed   = false;
+    }
+    if (ffSeed) {                         // not a real challenge: no key can answer it
+        Log::instance().error("SecurityAccess: the cluster gave an invalid seed - no key sent.");
+        return false;
+    }
     if (zeroSeed) {                       // ISO 14229: level already unlocked
         Log::instance().good("  seed is all zero - already unlocked, no key sent.");
         return true;
     }
     Log::instance().info("  seed = " + hexu::toHex(std::vector<uint8_t>(kr.seed.begin(), kr.seed.end())));
 
-    auto key = provider_->computeKey(kr);
+    // Computing or pasting a key outlasts the cluster's ~5 s session timeout. If
+    // the session dropped meanwhile, the key would be refused and could count.
+    auto pending = std::async(std::launch::async, [&] { return provider_->computeKey(kr); });
+    while (pending.wait_for(std::chrono::milliseconds(kKeepAliveMs)) != std::future_status::ready)
+        testerPresent();
+    auto key = pending.get();
     if (!key) {
         Log::instance().warn("SecurityAccess: key not provided - unlock aborted.");
         return false;
     }
+    if (std::all_of(key->begin(), key->end(), [&](uint8_t b) { return b == (*key)[0]; })) {
+        Log::instance().error("SecurityAccess: that key is all one byte, so it can't be right - "
+                              "not sent.");
+        return false;
+    }
+    if (lastKey_ && *lastKey_ == *key && lastSeed_ != kr.seed) {
+        Log::instance().error("SecurityAccess: that's the key from the last seed (still on the "
+                              "clipboard?) - not sent.");
+        return false;
+    }
+    lastSeed_ = kr.seed;
+    lastKey_  = key;
     std::string pdu;
     { char b[8]; std::snprintf(b, sizeof(b), "27%02X", keySub); pdu = b; }
     pdu += hexu::toHex(std::vector<uint8_t>(key->begin(), key->end()), false);

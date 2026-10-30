@@ -55,20 +55,29 @@ before anything is sent:
   cleared (`FF`) or a known preset. Any other address, length or value never
   reaches the bus, even from a bug.
 - It passes only while writing is enabled, only to the cluster's CAN ids
-  (`60A`/`481`), and at most 3 times per attempt (the write + 2 tries at putting
-  the old bytes back).
+  (`60A`/`481`), only over an OpenPort, and at most 3 times per attempt (the write
+  + 2 tries at putting the old bytes back).
+- Unlock requests only ever go to the cluster's CAN ids.
 
 **Before a write starts**, all of these must hold (the panel lists them):
 
 - Connected, vehicle checklist ticked, and the CAN ids are the cluster's.
-- SW identified, `0x1D0` backed up and `0x1D0` probed **on this connection**.
-  Disconnecting forgets all of it, because the next connection may be a different
-  car. A partial backup that skipped `0x1D0` doesn't count.
+- The adapter is an **OpenPort 2.0**. The write is too long for one CAN frame, and
+  ELM327 adapters refuse or mangle that, so they're limited to reads and backups.
+- SW identified, **full EEPROM backup** taken and `0x1D0` probed **on this
+  connection**. Disconnecting forgets all of it, because the next connection may
+  be a different car. A partial backup that skipped `0x1D0` doesn't count.
 - Current bytes recognized (cleared `FF` or a known preset). Only a restore can
   replace unrecognized bytes.
-- Battery **12.2-15.5 V** at the adapter. This is a hard stop, and no reading
-  counts as a fail.
-- *Arm writing* ticked, then `WRITE` typed. Arming covers one attempt.
+- Battery **12.8-15.5 V** at the adapter. This is a hard stop, and no reading
+  counts as a fail. With the ignition on, a battery alone sits below 12.8 V, so
+  this measures that a charger is really connected. A running engine can also
+  reach it, so the engine-off check is still yours.
+- **Rehearse** passed for this exact change. It runs every check a write would,
+  saves the old bytes, then stops, with writes off at the wire. A different preset
+  or different current bytes needs a new rehearsal, and each write uses one up.
+- *Arm writing* ticked, then `WRITE` typed. Arming covers one attempt and lapses
+  after 2 minutes. The vehicle checklist lapses after 15 minutes.
 
 **During a write:**
 
@@ -81,7 +90,10 @@ before anything is sent:
 - Battery and Cancel are checked one last time, then the write goes out **once**.
   It is never re-sent automatically.
 - The bytes are always read back, whatever the reply said. A lost reply doesn't
-  mean nothing changed, and an acknowledgement doesn't mean it worked.
+  mean nothing changed, and an acknowledgement doesn't mean it worked. Unless the
+  cluster flatly refused, the old bytes are watched for a few seconds more, in
+  case the write is still going in.
+- The app won't quit until the write has finished.
 
 **Outcomes:**
 
@@ -95,23 +107,31 @@ before anything is sent:
 | Bytes around it changed | `0x1D0` is right but nearby bytes differ | Compare with your full backup before driving |
 
 **Restore.** *Restore 0x1D0 from file...* loads a saved 9-byte `.bin` and writes
-it through the same path. The file must be exactly 9 bytes, must hold `FF` or a
+it through the same path. So recovery isn't held up, it doesn't need a rehearsal
+or a full backup, just the 9 bytes backed up on this connection. The file must be exactly 9 bytes, must hold `FF` or a
 known preset, and can't come from a different SW (read from its name). If the
 cluster currently holds unrecognized bytes, a restore can still replace them: that
 is what it's for. You must type `OVERWRITE` instead, and those bytes are saved first.
 
 ### What the app can't protect you from
 
-- **It can't see the car.** Stationary, engine off and charger connected are your
-  word, not measured facts.
+No software can make this risk-free. These remain, and they're yours to manage:
+
+- **It can't see the car.** Stationary and engine off are your word. Voltage shows
+  a charger or alternator is connected, not which.
 - **It can't tell which preset suits your car.** It only knows the value is a
   valid one. Picking the wrong display or suspension variant is on you, though
   *Restore* puts it back.
-- **Power loss or a dead cluster during the write itself.** Software can't stop
-  the battery or cable failing in that instant. Use a real charger and a USB cable,
-  not Bluetooth.
+- **Power loss or a failing cluster during the write itself.** The write takes
+  about a second, and software can't stop a battery, cable or EEPROM failing in
+  that second. Don't let the laptop sleep, and keep it on mains power.
+- **The preset table.** The values come from the Android app. Nothing here proves
+  they're right for every cluster and SW version.
 - **Everything here has only been tested against simulators.** The write has
-  not been proven on a real cluster. Do the first one with a full backup in hand.
+  not been proven on a real cluster. Rehearse first, and keep the full backup off
+  the machine.
+- **Someone else's car.** Don't make your first write on a car you can't afford to
+  have off the road, and only code a car you have the owner's permission to change.
 
 ### SecurityAccess key
 
@@ -148,7 +168,7 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
   The app won't touch the car until you tick the vehicle checklist (stationary,
   engine off, ignition on, charger connected). The header shows the live battery
   voltage, and the app warns before a backup or probe below 12.2 V. Writes are
-  refused outright outside 12.2-15.5 V.
+  refused outright outside 12.8-15.5 V.
 - Everything goes through the wire gate described above. The raw ELM327
   AT-command path is private to the adapter setup code, and an ELM327 sends only
   the bytes the gate checked.
@@ -157,17 +177,25 @@ FTDI driver first). Linux: `/dev/ttyACM*`. Pick it in the **Connection** panel.
   another app). The ELM327 path refuses any device that doesn't identify as one,
   and refuses to connect if setup fails: a refused `ATSH` would otherwise send
   requests to every module on the bus.
+- The serial port is locked to this app while open. A write that fails part-way
+  closes the link, because the adapter would otherwise join the half-sent command
+  to the next one. An unplugged adapter shows **LINK LOST** and blocks writing.
 - SecurityAccess (fallback only, see above): an all-zero seed (already unlocked)
   sends no key. After a rejected or unanswered key, unlock is blocked for 10
-  minutes so wrong keys can't push the cluster's failed-attempt counter. The block
-  survives a restart (`.ic204_key_lockout` next to the app). While you paste a key,
-  TesterPresent keeps the session open. A write attempt, and disconnecting, both
-  end in the default session.
+  minutes so wrong keys can't push the cluster's failed-attempt counter, and the
+  same goes if the cluster answers "wait" or "too many attempts". The block
+  survives a restart (`.ic204_key_lockout` next to the app). A key that's all one
+  byte, or the previous seed's key still on the clipboard, is never sent. While a
+  key is being computed or pasted, TesterPresent keeps the session open. Every
+  action ends in the default session.
+- The UnlockECU console must be given as a full path: nothing is looked up on the
+  PATH, it can't inherit the link to the car, and it's killed after 15 seconds.
 - Late replies can't pass for the current answer: replies must match the request's
-  service, and `0x1D0` is only trusted when two reads agree.
+  service, session or identifier, must come from the cluster's CAN id, and `0x1D0`
+  is only trusted when two reads agree.
 - Memory reads are confined to the 16 KB EEPROM window, and the backup is read
   twice and compared before it's saved. Backups never overwrite an existing file,
-  are flushed to disk, and are read back.
+  are flushed to disk, are read back, and are readable only by your user.
 - The full backup `.bin` is your safety net — keep it off the machine.
 - `.bin` dumps are git-ignored; never commit a vehicle's EEPROM.
 

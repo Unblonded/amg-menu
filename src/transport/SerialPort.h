@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -18,12 +19,14 @@ public:
     void close();
     bool isOpen() const { return fd_ >= 0; }
 
-    // Returns bytes written, or -1 on error.
+    // Returns bytes written, or -1 on error. All or nothing: a write that fails
+    // part-way closes the port, because the adapter would otherwise join the rest
+    // of the half-sent command to whatever is sent next, and act on the mixture.
     int write(const std::string& s);
     int write(const uint8_t* data, size_t n);
 
     // Read available bytes (non-exhaustive) into out; returns count (>=0) or -1.
-    // Blocks up to timeoutMs for the first byte.
+    // Blocks up to timeoutMs for the first byte. An unplugged adapter closes the port.
     int read(std::vector<uint8_t>& out, int timeoutMs);
 
     // Enumerate likely serial devices (tty.* / cu.* on macOS, ttyUSB*/ttyACM* on Linux).
@@ -42,6 +45,7 @@ public:
     const std::string& device() const { return device_; }
 
 private:
-    int         fd_ = -1;
+    static constexpr int kWriteTimeoutMs = 2000;
+    std::atomic<int> fd_{-1};   // isOpen() is also read by the UI and voltage threads
     std::string device_;
 };

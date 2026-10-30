@@ -67,9 +67,12 @@ bool Elm327::targetsCluster() const {
 }
 
 std::optional<double> Elm327::parseVolts(const std::string& reply) {
+    // Only "12.6V": a late reply must not be mistaken for a voltage.
     auto digit = reply.find_first_of("0123456789");
     if (digit == std::string::npos) return std::nullopt;
-    double v = std::atof(reply.c_str() + digit);
+    char* end = nullptr;
+    double v = std::strtod(reply.c_str() + digit, &end);
+    if (*end != 'V' && *end != 'v') return std::nullopt;
     if (v <= 0.0 || v > 40.0) return std::nullopt;
     return v;
 }
@@ -139,7 +142,7 @@ void Elm327::disconnect() {
     }
 }
 
-std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw) {
+std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw, const std::string& rxId) {
     // With ATH1 the ELM prints one CAN frame per line as "<3-hex id><PCI><data>",
     // PCI byte included, so ISO-TP is reassembled here: a single frame is a whole
     // message; a first frame gives the length and consecutive frames must follow
@@ -156,6 +159,8 @@ std::vector<uint8_t> Elm327::parseHexResponse(const std::string& raw) {
         for (char c : cur) if (!std::isspace((unsigned char)c)) packed += c;
         cur.clear();
         if (packed.size() < 5) return;
+        for (auto& c : packed) c = (char)std::toupper((unsigned char)c);
+        if (packed.compare(0, 3, rxId) != 0) return;    // not the cluster's reply
         auto bytes = hexu::fromHex(packed.substr(3));   // drop the 11-bit id
         if (bytes.empty()) return;
         int pci = bytes[0] >> 4;
@@ -253,7 +258,7 @@ std::vector<uint8_t> Elm327::exchange(const std::string& hexPdu, int timeoutMs) 
         Log::instance().warn("Adapter: " + tidy);
         return {};
     }
-    auto bytes = parseHexResponse(raw);
+    auto bytes = parseHexResponse(raw, cfg_.rxFilter);
     if (!bytes.empty()) Log::instance().rx("UDS< " + hexu::toHex(bytes));
     return bytes;
 }

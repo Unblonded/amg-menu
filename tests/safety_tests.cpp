@@ -28,6 +28,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -69,11 +70,13 @@ public:
         TornOnce,        // first write corrupts, later ones work
         TornAlways,      // every write corrupts
         BusDies,         // applied, then nothing answers at all
+        LateApplied,     // no answer, and old bytes served for a while before it lands
+        TornThenDead,    // corrupts; the restore lands, then nothing answers
     };
     Write write = Write::Normal;
     std::vector<uint8_t> mem;
     std::vector<std::vector<uint8_t>> wire;      // everything that passed the gate
-    int writes = 0, transientReadFails = 0;
+    int writes = 0, transientReadFails = 0, lateReads = 0;
     bool clobberNeighbour = false, flappingReads = false, cluster = true;
 
     explicit FakeCluster(const Bytes9& coding = kOff) : mem(16384, 0xFF) {
@@ -105,9 +108,11 @@ public:
 
 private:
     bool dead_ = false;
-    int  flip_ = 0;
+    int  flip_ = 0, lateLeft_ = 0;
+    Bytes9 late_{};
 
     std::vector<uint8_t> read(const std::vector<uint8_t>& p) {
+        if (lateLeft_ > 0 && --lateLeft_ == 0) set(late_);
         if (transientReadFails > 0) { --transientReadFails; return {0x7F, 0x23, 0x22}; }
         uint32_t off = (((uint32_t)p[4] << 8) | p[5]);
         std::vector<uint8_t> out = {0x63};
@@ -125,6 +130,12 @@ private:
             case Write::AckNotApplied:  break;
             case Write::LostApplied:    set(v); return {};
             case Write::BusDies:        set(v); dead_ = true; return {};
+            case Write::LateApplied:    late_ = v; lateLeft_ = lateReads; return {};
+            case Write::TornThenDead:
+                if (writes == 1) { set(kGarbage); return {0x7D}; }
+                set(v);
+                dead_ = true;
+                return {};
             case Write::TornOnce:
                 if (writes == 1) { set(kGarbage); return {0x7D}; }
                 set(v);
@@ -220,6 +231,14 @@ static void testWireGate() {
     for (int i = 0; i < ITransport::kWriteBudget; ++i) CHECK(budget.gate(writePdu(k3Pot)));
     CHECK(!budget.gate(writePdu(k3Pot)));              // spent
     CHECK(budget.gate(pdu("3E00")));                   // reads carry on
+    FakeCluster elsewhere;
+    elsewhere.cluster = false;
+    CHECK(elsewhere.gate(pdu("22F121")));              // other ids may be read
+    CHECK(!elsewhere.gate(pdu("2709")));               // but never asked to unlock
+    CHECK(!elsewhere.gate(pdu("270A0102030405060708")));
+    struct NoWrites : FakeCluster { bool supportsWrite() const override { return false; } } noWrites;
+    noWrites.setWritesEnabled(true);
+    CHECK(!noWrites.gate(writePdu(k3Pot)));            // adapter can't be trusted with it
     budget.setWritesEnabled(false);
     CHECK(!budget.gate(writePdu(k3Pot)));
 }
@@ -320,6 +339,13 @@ static void testWriteFailureModes() {
       Ic204Coding::Request q;
       q.target = k3Pot; q.expectedCurrent = kOff; q.dir = freshDir(); q.settleMs = 0;
       CHECK(c.writeCoding(q).status == Ic204Coding::Result::Status::Ok); }
+    // Old bytes right after a write with no answer aren't proof it failed.
+    { Rig r; r.fake.write = FakeCluster::Write::LateApplied; r.fake.lateReads = 9;
+      CHECK(r.write(k3Pot).status == S::Ok);
+      CHECK(r.fake.coding() == k3Pot); CHECK(r.wireWrites() == 1); }
+    // The restore can't be read back either: stop, don't send it again.
+    { Rig r(kMono); r.fake.write = FakeCluster::Write::TornThenDead;
+      CHECK(r.write(k3Pot).status == S::VerifyUnknown); CHECK(r.wireWrites() == 2); }
     { Rig r; r.fake.clobberNeighbour = true;
       auto res = r.write(k3Pot);
       CHECK(res.status == S::NeighboursChanged); CHECK(!res.ok()); }
@@ -334,10 +360,30 @@ static void testWriteFailureModes() {
 
 static writegate::State goodState() {
     writegate::State s;
-    s.connected = s.checklist = s.swIdentified = s.backupCoversCoding = s.probed =
-        s.currentRecognized = s.addressesCluster = s.armed = true;
+    s.connected = s.checklist = s.swIdentified = s.backupCoversCoding = s.fullBackup = s.probed =
+        s.currentRecognized = s.addressesCluster = s.adapterCanWrite = s.rehearsed = s.armed = true;
     s.volts = 13.2f;
     return s;
+}
+
+static void testRehearsal() {
+    Rig r(kMono);
+    Ic204Coding::Request q;
+    q.target = k3Pot; q.expectedCurrent = kMono; q.dir = r.dir; q.settleMs = 0; q.dryRun = true;
+    auto res = r.coder.writeCoding(q);
+    CHECK(res.status == S::Rehearsed); CHECK(res.ok());
+    CHECK(r.wireWrites() == 0); CHECK(r.fake.coding() == kMono);
+    CHECK(r.journal().find("rehearsal:") != std::string::npos);
+    CHECK(r.journal().find("write:") == std::string::npos);
+
+    // It stops for everything a real write would stop for.
+    Rig bad(kGarbage);
+    q.expectedCurrent = kGarbage; q.dir = bad.dir;
+    CHECK(bad.coder.writeCoding(q).status == S::AbortedUnrecognized);
+    Rig volts(kMono);
+    q.expectedCurrent = kMono; q.dir = volts.dir;
+    q.interlock = [] { return std::string("low"); };
+    CHECK(volts.coder.writeCoding(q).status == S::AbortedInterlock);
 }
 
 static void testWriteGate() {
@@ -346,7 +392,9 @@ static void testWriteGate() {
     for (bool writegate::State::*f : {&writegate::State::connected, &writegate::State::checklist,
                                       &writegate::State::swIdentified, &writegate::State::backupCoversCoding,
                                       &writegate::State::probed, &writegate::State::currentRecognized,
-                                      &writegate::State::addressesCluster, &writegate::State::armed}) {
+                                      &writegate::State::addressesCluster, &writegate::State::armed,
+                                      &writegate::State::fullBackup, &writegate::State::rehearsed,
+                                      &writegate::State::adapterCanWrite}) {
         auto s = goodState();
         s.*f = false;
         CHECK(blocker(s) != nullptr);
@@ -355,18 +403,27 @@ static void testWriteGate() {
     bad.currentRecognized = false;
     bad.restore = true;
     CHECK(blocker(bad) == nullptr);        // only a restore gets past unrecognized bytes
+    bad.fullBackup = bad.rehearsed = false;
+    CHECK(blocker(bad) == nullptr);        // recovery isn't held up by the extra steps
     bad.backupCoversCoding = false;
     CHECK(blocker(bad) != nullptr);        // and still needs everything else
+    bad.backupCoversCoding = true;
+    bad.adapterCanWrite = false;
+    CHECK(blocker(bad) != nullptr);
 
-    CHECK(writegate::voltsOk(12.2f));
+    CHECK(writegate::voltsOk(writegate::kMinVolts));
+    CHECK(writegate::voltsOk(12.8f));
     CHECK(writegate::voltsOk(14.4f));
     CHECK(writegate::voltsOk(15.5f));
-    for (float v : {-1.0f, 0.0f, 0.1f, 5.0f, 12.19f, 15.51f, 28.0f}) {
+    for (float v : {-1.0f, 0.0f, 0.1f, 5.0f, 12.2f, 12.6f, 12.79f, 15.51f, 28.0f}) {
         CHECK(!writegate::voltsOk(v));
         auto s = goodState();
         s.volts = v;
         CHECK(blocker(s) != nullptr);
     }
+
+    CHECK(!writegate::expired(1000, 0, 2000));
+    CHECK(writegate::expired(2000, 0, 2000));
 
     CHECK(writegate::swTagOf("ic204_0x1D0_before_2049022903_20261029_233700.bin") == "2049022903");
     CHECK(writegate::swTagOf("ic204_0x1D0_saved_dump_20261029_233700.bin").empty());
@@ -403,6 +460,10 @@ static void testSafeFile() {
     CHECK(back.size() == 3 && back[0] == 1);
     CHECK(safefile::freshPath(dir + "/x", ".bin") == dir + "/x_2.bin");
     CHECK(!safefile::writeNew(dir + "/missing/x.bin", a, 3));
+    struct stat st{};
+    CHECK(::stat(p.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);   // backups stay private
+    CHECK(safefile::appendLine(dir + "/j.log", "x"));
+    CHECK(::stat((dir + "/j.log").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
 
     // two saves inside one second must both survive
     auto one = Ic204Coding::saveOldBytes(kMono, dir, "2049022903");
@@ -415,21 +476,24 @@ static void testSafeFile() {
 
 class FakeKeys : public ITransport {
 public:
-    int keysSent = 0;
-    bool answerKey = true, zeroSeed = false;
+    int keysSent = 0, seedsAsked = 0, testers = 0, seedLen = 8;
+    bool answerKey = true, zeroSeed = false, ffSeed = false, accept = false;
     std::vector<uint8_t> next;
     std::vector<uint8_t> request(const std::string& hex, int) override {
         auto p = hexu::fromHex(hex);
         if (!gate(p)) return {};
         if (!next.empty()) { auto r = next; next.clear(); return r; }
+        if (p[0] == 0x3E) { ++testers; return {0x7E, 0x00}; }
         if (p[0] != 0x27) return {};
         if (p[1] & 1) {
+            ++seedsAsked;
             std::vector<uint8_t> r = {0x67, p[1]};
-            r.insert(r.end(), 8, zeroSeed ? 0x00 : 0x5A);
+            r.insert(r.end(), seedLen, zeroSeed ? 0x00 : ffSeed ? 0xFF : (uint8_t)seedsAsked);
             return r;
         }
         ++keysSent;
         if (!answerKey) return {};
+        if (accept) return {0x67, p[1]};
         return {0x7F, 0x27, 0x35};
     }
     bool isConnected() const override { return true; }
@@ -459,7 +523,11 @@ static void testSecurityAccess() {
         CHECK(t.keysSent == 0);
     }
     {   // a key that got no answer may still have counted
-        FakeKeys t; t.answerKey = false; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&keys);
+        uint8_t n = 0;
+        CallbackSeedKeyProvider fresh([&n](const SeedKeyRequest&) {   // a new key each time
+            return std::optional<std::array<uint8_t, 8>>(std::array<uint8_t, 8>{++n,2,3,4,5,6,7,8});
+        });
+        FakeKeys t; t.answerKey = false; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&fresh);
         CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903"));
         CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903"));
         CHECK(t.keysSent == 1);
@@ -474,11 +542,62 @@ static void testSecurityAccess() {
         t.next = {0x7E, 0x00};
         auto r = u.readMemoryByAddress(0x100001D0, 9);
         CHECK(!r.ok);
-        t.next = {0x63, 0x01};
-        CHECK(!u.readDataByIdentifier(0xF121).ok);  // no check of its own in this service
+        t.next = {0x63, 0xF1, 0x21, '1'};
+        CHECK(!u.readDataByIdentifier(0xF121).ok);  // right echo, wrong service
         t.next = {0x7F, 0x3E, 0x12};
         r = u.readMemoryByAddress(0x100001D0, 9);
         CHECK(!r.ok); CHECK(r.nrc == 0); CHECK(r.note == "stale negative response");
+    }
+    {   // the session only counts if it really is the extended one
+        FakeKeys t; UdsClient u; u.setTransport(&t);
+        t.next = {0x50, 0x01};
+        CHECK(!u.enterExtendedSession());
+        t.next = {0x50, 0x03, 0x00, 0x32};
+        CHECK(u.enterExtendedSession());
+    }
+    {   // another identifier's reply isn't this one's
+        FakeKeys t; UdsClient u; u.setTransport(&t);
+        t.next = {0x62, 0xF1, 0x50, '1'};
+        CHECK(!u.readDataByIdentifier(0xF121).ok);
+        t.next = {0x62, 0xF1, 0x21, '1'};
+        CHECK(u.readDataByIdentifier(0xF121).ok);
+    }
+    {   // a seed that isn't 8 real bytes gets no key
+        FakeKeys t; t.seedLen = 9; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&keys);
+        CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903")); CHECK(t.keysSent == 0);
+    }
+    {
+        FakeKeys t; t.ffSeed = true; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&keys);
+        CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903")); CHECK(t.keysSent == 0);
+    }
+    {   // the level 9 key pasted again for level 13 is never sent
+        FakeKeys t; t.accept = true; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&keys);
+        CHECK(u.securityAccess(0x09, 0x0A, 9, "2049022903"));
+        CHECK(!u.securityAccess(0x0D, 0x0E, 13, "2049022903"));
+        CHECK(t.keysSent == 1);
+    }
+    {   // nor a key that's plainly not one
+        CallbackSeedKeyProvider zero([](const SeedKeyRequest&) {
+            return std::optional<std::array<uint8_t, 8>>(std::array<uint8_t, 8>{});
+        });
+        FakeKeys t; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&zero);
+        CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903")); CHECK(t.keysSent == 0);
+    }
+    {   // "wait" or "too many attempts" from the cluster stops further asking
+        FakeKeys t; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&keys);
+        t.next = {0x7F, 0x27, 0x37};
+        CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903"));
+        CHECK(!u.securityAccess(0x09, 0x0A, 9, "2049022903"));
+        CHECK(t.seedsAsked == 0);
+    }
+    {   // a slow key source doesn't let the session drop
+        CallbackSeedKeyProvider slow([](const SeedKeyRequest&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+            return std::optional<std::array<uint8_t, 8>>(std::array<uint8_t, 8>{1,2,3,4,5,6,7,8});
+        });
+        FakeKeys t; t.accept = true; UdsClient u; u.setTransport(&t); u.setSeedKeyProvider(&slow);
+        CHECK(u.securityAccess(0x09, 0x0A, 9, "2049022903"));
+        CHECK(t.testers >= 1);
     }
     CHECK(UnlockEcuProvider::parseKey("0102030405060708\n").has_value());
     CHECK(!UnlockEcuProvider::parseKey("0102").has_value());
@@ -499,9 +618,49 @@ static void testUnlockTool() {
     CHECK(UnlockEcuProvider(tool("good", "echo 0102030405060708"), "db").computeKey(req).has_value());
     // Key-looking output from a failed run is not a key.
     CHECK(!UnlockEcuProvider(tool("bad", "echo 0102030405060708; exit 3"), "db").computeKey(req));
+    // A path that depends on the current folder could run anything.
+    tool("here", "echo 0102030405060708");
+    auto cwd = fs::current_path();
+    fs::current_path(dir);
+    CHECK(!UnlockEcuProvider("./here", "db").computeKey(req));
+    fs::current_path(cwd);
     auto t0 = std::chrono::steady_clock::now();
     CHECK(!UnlockEcuProvider(tool("hang", "exec sleep 60"), "db").computeKey(req));
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30));
+}
+
+// ---------------------------------------------------------------- serial link
+
+static void testSerial() {
+    int m = ::posix_openpt(O_RDWR | O_NOCTTY);
+    ::grantpt(m);
+    ::unlockpt(m);
+    std::string path = ::ptsname(m);
+
+    SerialPort a, b, c;
+    CHECK(!c.open(path, 12345));          // a rate it can't set isn't quietly replaced
+    CHECK(a.open(path, 115200));
+    CHECK(!b.open(path, 115200));         // no second program on the same adapter
+    a.close();
+    CHECK(b.open(path, 115200));
+
+    // An adapter that stops taking data: bounded, and nothing half-sent lingers.
+    std::vector<uint8_t> big(1 << 20, 'x');
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(b.write(big.data(), big.size()) == -1);
+    CHECK(!b.isOpen());
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
+
+    // Unplugged: reads say so, rather than quietly waiting out every timeout.
+    char sink[4096];
+    ::fcntl(m, F_SETFL, O_NONBLOCK);
+    while (::read(m, sink, sizeof(sink)) > 0) {}
+    SerialPort d;
+    CHECK(d.open(path, 115200));
+    ::close(m);
+    std::vector<uint8_t> in;
+    CHECK(d.read(in, 200) == -1);
+    CHECK(!d.isOpen());
 }
 
 // ---------------------------------------------------------------- adapters over a pty
@@ -573,6 +732,12 @@ static std::string elmReply(const std::string& cmd,
 
 static std::string hex9Pdu(const Bytes9& v) { return hexu::toHex(writePdu(v), false); }
 
+// An ELM327 is refused writes outright; this one isn't, to test the layers below.
+class WriteElm : public Elm327 {
+public:
+    bool supportsWrite() const override { return true; }
+};
+
 static void testElm() {
     {   // A refused ATSH would leave the broadcast header in place.
         FakePort p([](const std::string& c) { return elmReply(c, {{"ATSH60A", "?\r\r>"}}); });
@@ -591,6 +756,11 @@ static void testElm() {
         CHECK(e.connect(p.path(), 115200, {}));
         CHECK(e.targetsCluster());
         CHECK(e.batteryVoltage().value_or(0) > 13.0);
+        CHECK(!e.supportsWrite());
+        e.setWritesEnabled(true);
+        e.request(hex9Pdu(k3Pot), 300);                     // an ELM327 never carries a write
+        CHECK(p.count("3D") == 0);
+        e.setWritesEnabled(false);
 
         e.request(hex9Pdu(k3Pot), 300);                     // writes off: nothing goes out
         CHECK(p.count("3D") == 0);
@@ -605,7 +775,7 @@ static void testElm() {
     }
     {   // ids changed for reading: writes stay off the bus.
         FakePort p([](const std::string& c) { return elmReply(c); });
-        Elm327 e;
+        WriteElm e;
         Elm327::Config cfg;
         cfg.txHeader = "7E0";
         CHECK(e.connect(p.path(), 115200, cfg));
@@ -620,7 +790,7 @@ static void testElm() {
             if (c.rfind("3D", 0) == 0) return std::string("481037F3D78\r\r>");
             return elmReply(c);
         });
-        Elm327 e;
+        WriteElm e;
         CHECK(e.connect(p.path(), 115200, {}));
         e.setWritesEnabled(true);
         auto r = e.request(hex9Pdu(k3Pot), 500);
@@ -640,6 +810,23 @@ static void testElm() {
         auto r = e.request("22F121", 500);
         CHECK(r.size() == 4 && r[0] == 0x62);
         CHECK(reads.load() == 2);
+        e.disconnect();
+    }
+    {   // A reply from any other module isn't the cluster's answer.
+        FakePort p([](const std::string& c) {
+            return c.rfind("22", 0) == 0 ? std::string("7E80462F121AA\r\r>") : elmReply(c);
+        });
+        Elm327 e;
+        CHECK(e.connect(p.path(), 115200, {}));
+        CHECK(e.request("22F121", 500).empty());
+        e.disconnect();
+    }
+    // Only a real voltage reply counts as a reading.
+    for (const char* junk : {"12.6\r\r>", "ELM327 v2.1\r\r>", "4810462\r\r>", "NO DATA\r\r>"}) {
+        FakePort p([&](const std::string& c) { return elmReply(c, {{"ATRV", junk}}); });
+        Elm327 e;
+        CHECK(e.connect(p.path(), 115200, {}));
+        CHECK(!e.batteryVoltage().has_value());
         e.disconnect();
     }
     // Adapter faults are failures, not data.
@@ -704,6 +891,40 @@ static void testOpenPort() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(countOf(p2.raw(), "att5") == b2);
     op2.disconnect();
+
+    // A cluster that says "wait" for ever can't hold the write half-sent; after
+    // too many, nothing more goes out, even if it then says go.
+    auto canFrame = [](std::initializer_list<uint8_t> data) {
+        std::string f = "ar5";
+        f += (char)17;                                          // length
+        f += (char)0;                                           // type
+        f += std::string(4, '\0');                              // timestamp
+        f += std::string("\x00\x00\x04\x81", 4);                // id 0x481
+        for (uint8_t b : data) f += (char)b;
+        f.resize(21, '\0');
+        return f;
+    };
+    std::atomic<bool> stall{false};
+    FakePort p3([&](const std::string& c) -> std::string {
+        if (c.rfind("ati", 0) == 0)  return "ari OpenPort 2.0\r\n";
+        if (c == "ata" || c.rfind("ato5", 0) == 0) return "aro\r\n";
+        if (c.rfind("atf5", 0) == 0) return "arf 1\r\n";
+        if (stall.exchange(false)) {
+            std::string out;
+            for (int i = 0; i < 20; ++i) out += canFrame({0x31, 0, 0});
+            return out + canFrame({0x30, 0, 0});
+        }
+        return {};
+    }, '\n');
+    OpenPort op3;
+    CHECK(op3.open(p3.path(), cfg));
+    op3.setWritesEnabled(true);
+    int b3 = countOf(p3.raw(), "att5");
+    stall = true;
+    op3.request(hex9Pdu(k3Pot), 300);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(countOf(p3.raw(), "att5") == b3 + 1);                 // the first frame, and no more
+    op3.disconnect();
 }
 
 int main() {
@@ -712,10 +933,12 @@ int main() {
         {"write: happy path",     testWriteHappyPath},
         {"write: refusals",       testWriteRefusals},
         {"write: failure modes",  testWriteFailureModes},
+        {"rehearsal",             testRehearsal},
         {"write preconditions",   testWriteGate},
         {"saved files",           testSafeFile},
         {"SecurityAccess",        testSecurityAccess},
         {"UnlockECU tool",        testUnlockTool},
+        {"serial link",           testSerial},
         {"ELM327 on the wire",    testElm},
         {"OpenPort on the wire",  testOpenPort},
     };

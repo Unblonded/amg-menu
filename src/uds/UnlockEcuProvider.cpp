@@ -5,6 +5,7 @@
 #include <cctype>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
 #include <poll.h>
 #include <signal.h>
@@ -40,6 +41,12 @@ std::optional<std::array<uint8_t, 8>> UnlockEcuProvider::computeKey(const SeedKe
         Log::instance().error("UnlockECU: set the console path and db.json path first.");
         return std::nullopt;
     }
+    // Absolute only: a bare name would run whatever the PATH or the current folder
+    // happens to hold, with the seed and the right to answer it.
+    if (exe_[0] != '/') {
+        Log::instance().error("UnlockECU: the console path must be a full path.");
+        return std::nullopt;
+    }
     // sw must be the 10-digit part number; the ecu name is IC204_<sw>.
     if (req.sw.size() != 10 ||
         !std::all_of(req.sw.begin(), req.sw.end(), [](char c){ return c >= '0' && c <= '9'; })) {
@@ -67,11 +74,11 @@ std::optional<std::array<uint8_t, 8>> UnlockEcuProvider::computeKey(const SeedKe
         const char* argv[] = { exe_.c_str(), "-d", db_.c_str(), "-n", name.c_str(),
                                "-l", level.c_str(), "-s", seedHex.c_str(), nullptr };
         ::execv(exe_.c_str(), const_cast<char* const*>(argv));
-        ::execvp(exe_.c_str(), const_cast<char* const*>(argv));   // fall back to PATH
         _exit(127);
     }
 
     ::close(fds[1]);
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
     // A hung tool must not hold the session open for ever: the seed has a short
     // life anyway. Bounded in size too, since only a short hex key is expected.
     std::string out;

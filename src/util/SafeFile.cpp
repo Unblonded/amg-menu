@@ -10,9 +10,13 @@
 #if defined(_WIN32)
 #include <io.h>
 static int syncFile(FILE* f) { return ::_commit(::_fileno(f)); }
+static void ownerOnly(FILE*) {}
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 static int syncFile(FILE* f) { return ::fsync(::fileno(f)); }
+// A dump holds what's in the car's EEPROM: not for other users of the machine.
+static void ownerOnly(FILE* f) { ::fchmod(::fileno(f), 0600); }
 #endif
 
 namespace safefile {
@@ -28,6 +32,7 @@ std::string freshPath(const std::string& base, const std::string& ext) {
 bool writeNew(const std::string& path, const uint8_t* data, size_t size) {
     FILE* f = std::fopen(path.c_str(), "wbx");
     if (!f) { Log::instance().error("Could not create " + path); return false; }
+    ownerOnly(f);
     bool ok = std::fwrite(data, 1, size, f) == size && std::fflush(f) == 0 && syncFile(f) == 0;
     ok = std::fclose(f) == 0 && ok;
     if (!ok) { Log::instance().error("Write failed (disk full?): " + path); return false; }
@@ -44,6 +49,7 @@ bool writeNew(const std::string& path, const uint8_t* data, size_t size) {
 bool appendLine(const std::string& path, const std::string& line) {
     FILE* f = std::fopen(path.c_str(), "ab");
     if (!f) { Log::instance().error("Could not open " + path); return false; }
+    ownerOnly(f);
     std::string out = line + "\n";
     bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size() &&
               std::fflush(f) == 0 && syncFile(f) == 0;

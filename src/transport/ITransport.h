@@ -39,6 +39,8 @@ public:
     // True only while this transport addresses the cluster itself. The CAN ids
     // are editable for reads, but a write never goes to any other module.
     virtual bool targetsCluster() const = 0;
+    // False for an adapter that can't be trusted to send a write intact.
+    virtual bool supportsWrite() const { return true; }
 
     static constexpr int      kClusterTxId = 0x60A;
     static constexpr int      kClusterRxId = 0x481;
@@ -99,8 +101,11 @@ public:
     // Single gate every transport calls right before putting a PDU on the bus.
     // A passing write spends one unit of the budget.
     bool gate(const std::vector<uint8_t>& pdu) {
+        // Unlock requests are only ever for the cluster: another module has its
+        // own failed-attempt counter, which this tool must not touch.
+        if (!pdu.empty() && pdu[0] == 0x27 && !targetsCluster()) return false;
         if (isAllowedReadOnly(pdu)) return true;
-        if (!writesEnabled_ || writesLeft_ <= 0 || !targetsCluster() ||
+        if (!writesEnabled_ || writesLeft_ <= 0 || !targetsCluster() || !supportsWrite() ||
             !isAllowedCodingWrite(pdu))
             return false;
         --writesLeft_;

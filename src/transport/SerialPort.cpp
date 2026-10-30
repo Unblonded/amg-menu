@@ -22,6 +22,8 @@ std::vector<SerialPort::PortInfo> SerialPort::listDetailed() { return {}; }
 #include <errno.h>
 #include <poll.h>
 #include <dirent.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <cstring>
 #include <cstdlib>
 #include <climits>
@@ -34,23 +36,38 @@ std::vector<SerialPort::PortInfo> SerialPort::listDetailed() { return {}; }
 
 SerialPort::~SerialPort() { close(); }
 
-static speed_t baudConst(int baud) {
+static bool baudConst(int baud, speed_t& out) {
     switch (baud) {
-        case 9600:   return B9600;
-        case 19200:  return B19200;
-        case 38400:  return B38400;
-        case 57600:  return B57600;
-        case 115200: return B115200;
-        case 230400: return B230400;
-        default:     return B115200;
+        case 9600:   out = B9600;   return true;
+        case 19200:  out = B19200;  return true;
+        case 38400:  out = B38400;  return true;
+        case 57600:  out = B57600;  return true;
+        case 115200: out = B115200; return true;
+        case 230400: out = B230400; return true;
+        default:     return false;
     }
 }
 
 bool SerialPort::open(const std::string& device, int baud) {
     close();
-    fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    speed_t sp;
+    if (!baudConst(baud, sp)) {
+        Log::instance().error("Serial: unsupported baud rate " + std::to_string(baud));
+        return false;
+    }
+    // CLOEXEC: the external key tool must not inherit the link to the car.
+    fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
-        Log::instance().error("Serial: cannot open " + device + " (" + std::strerror(errno) + ")");
+        Log::instance().error("Serial: cannot open " + device + " (" + std::strerror(errno) +
+                              "). Is another app, or another copy of this one, using it?");
+        return false;
+    }
+    // Nobody else may open the port while it's ours: two programs talking through
+    // one adapter would corrupt each other's commands.
+    // TIOCEXCL covers other software, but not every tty honours it, so a lock too.
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0 || ::ioctl(fd_, TIOCEXCL) != 0) {
+        Log::instance().error("Serial: " + device + " is in use by another program.");
+        close();
         return false;
     }
 
@@ -61,11 +78,10 @@ bool SerialPort::open(const std::string& device, int baud) {
         return false;
     }
     cfmakeraw(&tio);
-    speed_t sp = baudConst(baud);
     cfsetispeed(&tio, sp);
     cfsetospeed(&tio, sp);
     tio.c_cflag |= (CLOCAL | CREAD);
-    tio.c_cflag &= ~CRTSCTS;
+    tio.c_cflag &= ~(CRTSCTS | CSTOPB);
     tio.c_cc[VMIN]  = 0;
     tio.c_cc[VTIME] = 0;
 
@@ -80,7 +96,11 @@ bool SerialPort::open(const std::string& device, int baud) {
 }
 
 void SerialPort::close() {
-    if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+    int fd = fd_.exchange(-1);
+    if (fd >= 0) {
+        ::ioctl(fd, TIOCNXCL);
+        ::close(fd);
+    }
     device_.clear();
 }
 
@@ -89,11 +109,17 @@ int SerialPort::write(const uint8_t* data, size_t n) {
     size_t off = 0;
     while (off < n) {
         ssize_t w = ::write(fd_, data + off, n - off);
-        if (w < 0) {
-            if (errno == EAGAIN) continue;
-            return -1;
+        if (w >= 0) { off += static_cast<size_t>(w); continue; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN) {                    // adapter not taking data: bounded wait
+            pollfd pfd{fd_, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, kWriteTimeoutMs);
+            if (pr > 0 && (pfd.revents & POLLOUT)) continue;
+            if (pr < 0 && errno == EINTR) continue;
         }
-        off += static_cast<size_t>(w);
+        Log::instance().error("Serial: write failed - link closed.");
+        close();
+        return -1;
     }
     return static_cast<int>(off);
 }
@@ -106,11 +132,16 @@ int SerialPort::read(std::vector<uint8_t>& out, int timeoutMs) {
     if (fd_ < 0) return -1;
     pollfd pfd{fd_, POLLIN, 0};
     int pr = ::poll(&pfd, 1, timeoutMs);
-    if (pr < 0) return -1;
+    if (pr < 0) return errno == EINTR ? 0 : -1;
     if (pr == 0) return 0; // timeout, nothing yet
     uint8_t buf[512];
-    ssize_t r = ::read(fd_, buf, sizeof(buf));
-    if (r < 0) return (errno == EAGAIN) ? 0 : -1;
+    ssize_t r = (pfd.revents & POLLIN) ? ::read(fd_, buf, sizeof(buf)) : 0;
+    if (r < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (r <= 0) {                             // hung up: unplugged or out of range
+        Log::instance().error("Serial: adapter disappeared - link closed.");
+        close();
+        return -1;
+    }
     out.insert(out.end(), buf, buf + r);
     return static_cast<int>(r);
 }
