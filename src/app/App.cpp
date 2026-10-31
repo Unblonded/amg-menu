@@ -40,6 +40,7 @@ App::App() {
     std::string dataDir = exepath::dataDir();
     std::snprintf(backupDir_, sizeof(backupDir_), "%s/backups", dataDir.c_str());
     originalDir_ = dataDir + "/backups";
+    configPath_  = dataDir + "/config.txt";   // next to the app's data, remembers the CBF
     std::error_code dirEc;
     fs::create_directories(dataDir, dirEc);   // the lockout file below lives here
     provider_ = std::make_unique<CallbackSeedKeyProvider>(
@@ -52,6 +53,7 @@ App::App() {
     for (size_t i = 0; i < t.size(); ++i)
         if (t[i].label == "COLOR_3POT_AIR") { targetIdx_ = static_cast<int>(i); break; }
     Log::instance().info("amg-menu ready. Read-only by default; the 0x1D0 coding write is off until armed.");
+    loadConfig();   // restore and auto-load the last CBF used, if it still exists
     voltThread_ = std::thread([this] { pollVoltage(); });
     startDetect();
 }
@@ -767,6 +769,30 @@ void App::drawConnectionPanel() {
     ImGui::Dummy(ImVec2(0, 6));
 }
 
+void App::loadConfig() {
+    std::ifstream in(configPath_);
+    if (!in) return;
+    std::string line;
+    const std::string key = "cbf_path=";
+    while (std::getline(in, line)) {
+        if (line.rfind(key, 0) != 0) continue;
+        std::string val = line.substr(key.size());
+        while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' '))
+            val.pop_back();
+        std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", val.c_str());
+    }
+    // Only auto-load if the remembered file is still there; otherwise just keep
+    // the path visible in the box so the user sees what it was.
+    std::error_code ec;
+    if (cbfPath_[0] && fs::is_regular_file(cbfPath_, ec)) cbf_.load(cbfPath_);
+}
+
+void App::saveCbfPath() {
+    std::ofstream out(configPath_, std::ios::trunc);
+    if (!out) return;
+    out << "cbf_path=" << cbfPath_ << "\n";
+}
+
 void App::drawCbfPanel() {
     sectionTitle("CBF description file");
     ImGui::SetNextItemWidth(300);
@@ -777,10 +803,11 @@ void App::drawCbfPanel() {
         if (auto path = filedialog::openFile("Choose a CBF description file", "cbf")) {
             std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", path->c_str());
             cbf_.load(cbfPath_);
+            if (cbf_.loaded()) saveCbfPath();
         }
     }
     ImGui::SameLine();
-    if (ImGui::Button("Load CBF")) { if (cbfPath_[0]) cbf_.load(cbfPath_); }
+    if (ImGui::Button("Load CBF")) { if (cbfPath_[0]) { cbf_.load(cbfPath_); if (cbf_.loaded()) saveCbfPath(); } }
     ImGui::EndDisabled();
 
     if (cbf_.loaded()) {
@@ -915,7 +942,9 @@ void App::drawWritePanel() {
     req(ws.addressesCluster, "talking to the cluster (CAN ids 60A/481)");
     req(ws.adapterCanWrite, "adapter is an OpenPort 2.0");
     req(ws.swIdentified, "SW identified on this connection");
-    req(ws.fullBackup, "full EEPROM backup on this connection");
+    req(ws.backupCoversCoding, "0x1D0 backed up on this connection");
+    if (!ws.fullBackup)
+        ImGui::TextColored(theme::kMuted, "full EEPROM backup optional but recommended");
     req(ws.probed, "0x1D0 probed");
     if (ws.probed) req(ws.currentRecognized, "current 0x1D0 is recognized (FF or a known preset)");
     {

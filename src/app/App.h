@@ -77,6 +77,8 @@ private:
     std::string readSwId();    // worker: the 10-digit SW, or "" if none answers
     bool unlockBoth(); // helper run inside worker
     void refreshAutoKeyCoverage(); // recompute autoKeyCovered_ from identifiedSw_
+    void loadConfig();  // read config.txt in dataDir(): restore & auto-load last CBF
+    void saveCbfPath(); // persist the current CBF path to config.txt
     // Worker: extended session + signature check. Reads need no SecurityAccess;
     // only if the cluster refuses with 7F 23 33 does this fall back to unlocking.
     bool openForReads(Ic204Backup& io);
@@ -127,6 +129,7 @@ private:
     bool                           autoKeyCovered_ = false;
     CbfFile                        cbf_;
     char                           cbfPath_[512] = {0};
+    std::string                    configPath_;  // dataDir()/config.txt: remembers cbfPath_
     std::string                    lastBackupPath_;
     std::string                    lastCodingBackupPath_; // standalone 9-byte 0x1D0 backup
     std::vector<uint8_t>           lastDump_;
