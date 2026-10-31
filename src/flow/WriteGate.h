@@ -58,8 +58,9 @@ inline const char* blocker(const State& s) {
     if (!s.swIdentified)       return "Identify the SW on this connection first.";
     if (!s.backupCoversCoding) return "Back up 0x1D0 on this connection first (a partial backup "
                                       "that skipped 0x1D0 doesn't count).";
-    if (!s.fullBackup && !s.restore)
-                               return "Take a full EEPROM backup on this connection first.";
+    // A full EEPROM backup is recommended but not required: the 0x1D0 window the
+    // write touches is already backed up above (backupCoversCoding), plus the
+    // original and pre-write saves, so the bytes being changed are recoverable.
     if (!s.probed)             return "Probe 0x1D0 first.";
     if (!s.currentRecognized && !s.restore)
                                return "0x1D0 holds unrecognized bytes; only a restore can replace them.";

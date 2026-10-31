@@ -656,11 +656,17 @@ static void testWriteGate() {
                                       &writegate::State::swIdentified, &writegate::State::backupCoversCoding,
                                       &writegate::State::probed, &writegate::State::currentRecognized,
                                       &writegate::State::addressesCluster, &writegate::State::armed,
-                                      &writegate::State::fullBackup, &writegate::State::rehearsed,
+                                      &writegate::State::rehearsed,
                                       &writegate::State::adapterCanWrite}) {
         auto s = goodState();
         s.*f = false;
         CHECK(blocker(s) != nullptr);
+    }
+    {   // A full EEPROM backup is recommended but no longer required to write:
+        // the 0x1D0 window is still backed up (backupCoversCoding stays required).
+        auto s = goodState();
+        s.fullBackup = false;
+        CHECK(blocker(s) == nullptr);
     }
     auto bad = goodState();
     bad.currentRecognized = false;
