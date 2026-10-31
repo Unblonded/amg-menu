@@ -41,6 +41,7 @@ public:
 private:
     // ---- panels ----
     void drawHeaderBar();
+    void drawBasicPanel();      // clean tab: dropdown + Check + Write
     void drawConnectionPanel();
     void drawCbfPanel();
     void drawActionsPanel();
@@ -48,6 +49,8 @@ private:
     void drawWritePanel();
     void drawLogPanel();
     void drawKeyModal();
+    void drawTargetCombo();     // the target-preset dropdown, shared by both tabs
+    void requestWriteConfirm(); // stage the write and open the confirm modal
     void drawWriteConfirmModal();
 
     // ---- worker actions (run off-thread) ----
@@ -158,6 +161,7 @@ private:
     std::array<uint8_t, 9>         rehearsedCurrent_{};
     bool                           useAutoKey_ = true;       // embedded UnlockECU algo vs manual paste
     char                           writeConfirm_[16] = {0};  // must type WRITE
+    bool                           wantWriteConfirm_ = false; // open confirm next frame
     // The bytes the next confirmed write will put at 0x1D0, and a label for it.
     // Set when opening the confirm dialog: either the selected preset, or the
     // bytes loaded from a saved file for a restore.

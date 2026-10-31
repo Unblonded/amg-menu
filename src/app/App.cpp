@@ -942,10 +942,7 @@ void App::drawActionsPanel() {
     ImGui::Dummy(ImVec2(0, 6));
 }
 
-void App::drawCodingPanel() {
-    sectionTitle("Coding window  0x1D0");
-
-    // Target preset selector.
+void App::drawTargetCombo() {
     const auto& t = variants::table();
     ImGui::SetNextItemWidth(220);
     if (ImGui::BeginCombo("target preset", targetLabel().c_str())) {
@@ -957,6 +954,123 @@ void App::drawCodingPanel() {
             }
         ImGui::EndCombo();
     }
+}
+
+void App::requestWriteConfirm() {
+    writeTarget_       = targetBytes();
+    writeTargetLabel_  = targetLabel();
+    writeIsRestore_    = targetOriginal_;
+    writeIsOriginal_   = targetOriginal_;
+    writeFileUntagged_ = false;
+    writeConfirm_[0]   = 0;
+    wantWriteConfirm_  = true;   // draw() opens the modal at the shared scope
+}
+
+// The clean, two-button tab: select a target, Check (one-click backup + probe +
+// rehearse), then Write. Setup (connect, identify, CBF, full backup) lives in
+// Advanced; this tab assumes it's done and keeps every write safeguard intact.
+void App::drawBasicPanel() {
+    bool idle = !busy();
+    sectionTitle("AMG coding  0x1D0");
+
+    bool connected = connected_.load() && !linkLost_.load();
+    if (!connected) {
+        ImGui::TextColored(theme::kWarn,
+            "Not connected. Open the Advanced tab to connect and identify the cluster.");
+    } else if (identifiedSw_.empty()) {
+        ImGui::TextColored(theme::kWarn,
+            "Connected, but no SW identified - run Identify in the Advanced tab.");
+    } else {
+        ImGui::TextColored(theme::kGood, "Connected  -  SW %s %s", identifiedSw_.c_str(),
+                           autoKeyCovered_ ? "(key ready)" : "(SW not in key table)");
+    }
+    float v = batteryV_.load();
+    if (v > 0.0f) {
+        bool vok = writegate::voltsOk(v, writeMinVolts_);
+        ImGui::TextColored(vok ? theme::kGood : theme::kWarn, "Battery %.2f V%s", v,
+                           vok ? "" : "  (outside write limits)");
+    }
+
+    ImGui::Dummy(ImVec2(0, 6));
+    ImGui::Checkbox("Vehicle stationary, ignition on, engine running or charger on",
+                    &vehicleConfirmed_);
+
+    ImGui::Dummy(ImVec2(0, 8));
+    ImGui::TextUnformatted("What to write:");
+    drawTargetCombo();
+    {
+        auto tb = targetBytes();
+        std::string hx = hexu::toHex(std::vector<uint8_t>(tb.begin(), tb.end()));
+        ImGui::TextColored(theme::kMuted, "bytes: %s", hx.c_str());
+    }
+    if (idle && coding_.read) {
+        std::string cur = hexu::toHex(std::vector<uint8_t>(coding_.current.begin(),
+                                                           coding_.current.end()));
+        ImGui::TextColored(theme::kMuted, "now:   %s  (%s)", cur.c_str(),
+                           coding_.stateLabel.c_str());
+    }
+
+    ImGui::Dummy(ImVec2(0, 10));
+
+    // 1. Check: one-click backup + probe + rehearse.
+    writegate::State ps = idle ? writeState(false) : writegate::State{};
+    ps.backupCoversCoding = ps.probed = ps.currentRecognized = ps.rehearsed = ps.armed = true;
+    bool checkReady = idle && writegate::blocker(ps) == nullptr && (!useAutoKey_ || autoKeyCovered_);
+    ImGui::BeginDisabled(!checkReady);
+    if (ImGui::Button("1.  Check", ImVec2(150, 44))) startPreflight();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextColored(theme::kMuted, "backs up 0x1D0, probes,\nthen rehearses the write");
+
+    ImGui::Dummy(ImVec2(0, 6));
+
+    // 2. Write: pressing it arms the write; the typed confirm is the real gate.
+    writegate::State ws = idle ? writeState(false) : writegate::State{};
+    ws.armed = true;
+    writegate::State rs = ws; rs.restore = true;
+    bool canRestore = idle && writegate::blocker(rs) == nullptr;
+    bool canWrite = targetOriginal_ ? canRestore : (idle && writegate::blocker(ws) == nullptr);
+    ImGui::BeginDisabled(!canWrite);
+    ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
+    if (ImGui::Button(targetOriginal_ ? "2.  Write ORIGINAL" : "2.  Write", ImVec2(150, 44))) {
+        writeArmed_ = true; writeArmedAt_ = nowMs();
+        requestWriteConfirm();
+    }
+    ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (idle && !canWrite && !targetOriginal_)
+        ImGui::TextColored(theme::kMuted, "run Check first,\nthen Write unlocks");
+    else
+        ImGui::TextColored(theme::kMuted, "sends the write after you\ntype WRITE to confirm");
+
+    if (haveWriteResult_ && !busy()) {
+        ImGui::Dummy(ImVec2(0, 8));
+        using S = Ic204Coding::Result::Status;
+        bool severe = lastWrite_.status == S::VerifyFailedNotRestored ||
+                      lastWrite_.status == S::VerifyUnknown ||
+                      lastWrite_.status == S::NeighboursChanged ||
+                      lastWrite_.status == S::LostAfterRestart;
+        ImVec4 c = lastWrite_.ok() ? theme::kGood : (severe ? theme::kError : theme::kWarn);
+        ImGui::PushStyleColor(ImGuiCol_Text, c);
+        ImGui::TextWrapped("%s", lastWrite_.message.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (busy()) {
+        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::TextColored(theme::kAccent, "Working...");
+    }
+
+    ImGui::Dummy(ImVec2(0, 10));
+    ImGui::TextColored(theme::kMuted,
+        "Connect, identify, load a CBF or take a full backup in the Advanced tab.");
+}
+
+void App::drawCodingPanel() {
+    sectionTitle("Coding window  0x1D0");
+
+    // Target preset selector.
+    drawTargetCombo();
     {
         auto tb = targetBytes();
         std::string hx = hexu::toHex(std::vector<uint8_t>(tb.begin(), tb.end()));
@@ -1065,27 +1179,13 @@ void App::drawWritePanel() {
     }
 
     ImGui::Dummy(ImVec2(0, 6));
-    // One-click pre-flight: it does the backup, probe and rehearse itself, so it
-    // needs only the prerequisites it can't produce (connection, checklist, SW,
-    // adapter, voltage, key coverage).
-    writegate::State ps = ws;
-    ps.backupCoversCoding = ps.probed = ps.currentRecognized = ps.rehearsed = ps.armed = true;
-    bool preflightReady = idle && writegate::blocker(ps) == nullptr &&
-                          (!useAutoKey_ || autoKeyCovered_);
-    ImGui::BeginDisabled(!preflightReady);
-    if (ImGui::Button("Pre-flight check (backup + probe + rehearse)", ImVec2(320, 32)))
-        startPreflight();
-    ImGui::EndDisabled();
-    ImGui::TextColored(theme::kMuted,
-                       "One click before arming: backs up 0x1D0, probes, then rehearses.");
-
-    ImGui::Dummy(ImVec2(0, 4));
     writegate::State ds = ws;
     ds.rehearsed = ds.armed = true;
     ImGui::BeginDisabled(!idle || writegate::blocker(ds) != nullptr);
-    if (ImGui::Button("Rehearse only (sends no write)", ImVec2(200, 28))) startRehearsal();
+    if (ImGui::Button("Rehearse (sends no write)", ImVec2(200, 28))) startRehearsal();
     ImGui::EndDisabled();
-    ImGui::TextColored(theme::kMuted, "Or run the steps yourself; this just rehearses.");
+    ImGui::TextColored(theme::kMuted, "Runs every check a write would, then stops. "
+                       "(The Basic tab does backup + probe + rehearse in one click.)");
 
     ImGui::Dummy(ImVec2(0, 4));
     if (ImGui::Checkbox("Arm writing (one write; lapses after 2 minutes)", &writeArmed_))
@@ -1100,15 +1200,8 @@ void App::drawWritePanel() {
     ImGui::BeginDisabled(!canWrite);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
     if (ImGui::Button(targetOriginal_ ? "Write original 0x1D0..." : "Write preset 0x1D0...",
-                      ImVec2(200, 30))) {
-        writeTarget_      = targetBytes();
-        writeTargetLabel_ = targetLabel();
-        writeIsRestore_   = targetOriginal_;
-        writeIsOriginal_  = targetOriginal_;
-        writeFileUntagged_ = false;
-        writeConfirm_[0]  = 0;
-        ImGui::OpenPopup("Confirm coding write");
-    }
+                      ImVec2(200, 30)))
+        requestWriteConfirm();
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -1117,8 +1210,6 @@ void App::drawWritePanel() {
     if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
     ImGui::EndDisabled();
     ImGui::TextColored(theme::kMuted, "preset: %s", targetLabel().c_str());
-
-    drawWriteConfirmModal();
 
     if (haveWriteResult_ && !busy()) {
         ImGui::Dummy(ImVec2(0, 4));
@@ -1310,11 +1401,25 @@ void App::draw() {
     if (leftW < 380) leftW = 380;
 
     ImGui::BeginChild("left", ImVec2(leftW, 0), false);
-    drawConnectionPanel();
-    drawCbfPanel();
-    drawActionsPanel();
-    drawCodingPanel();
-    drawWritePanel();
+    if (ImGui::BeginTabBar("tabs")) {
+        if (ImGui::BeginTabItem("Basic")) {
+            drawBasicPanel();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Advanced")) {
+            drawConnectionPanel();
+            drawCbfPanel();
+            drawActionsPanel();
+            drawCodingPanel();
+            drawWritePanel();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    // The confirm popup is opened at this (left-child) scope so a Write button in
+    // either tab triggers the same modal; the buttons only set wantWriteConfirm_.
+    if (wantWriteConfirm_) { wantWriteConfirm_ = false; ImGui::OpenPopup("Confirm coding write"); }
+    drawWriteConfirmModal();
     ImGui::EndChild();
 
     ImGui::SameLine();
