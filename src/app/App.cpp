@@ -854,25 +854,35 @@ void App::drawConnectionPanel() {
 void App::loadConfig() {
     std::ifstream in(configPath_);
     if (!in) return;
-    std::string line;
-    const std::string key = "cbf_path=";
+    auto trim = [](std::string v) {
+        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+        return v;
+    };
+    std::string line, amg;
     while (std::getline(in, line)) {
-        if (line.rfind(key, 0) != 0) continue;
-        std::string val = line.substr(key.size());
-        while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' '))
-            val.pop_back();
-        std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", val.c_str());
+        if (line.rfind("cbf_path=", 0) == 0)
+            std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", trim(line.substr(9)).c_str());
+        else if (line.rfind("amg_preset=", 0) == 0)
+            amg = trim(line.substr(11));
     }
-    // Only auto-load if the remembered file is still there; otherwise just keep
-    // the path visible in the box so the user sees what it was.
+    // Restore the remembered AMG preset (the Basic tab's single "AMG" choice).
+    if (!amg.empty()) {
+        const auto& t = variants::table();
+        for (int i = 0; i < (int)t.size(); ++i)
+            if (t[i].label == amg) { targetIdx_ = i; targetOriginal_ = false; break; }
+    }
+    // Only auto-load the CBF if the remembered file is still there.
     std::error_code ec;
     if (cbfPath_[0] && fs::is_regular_file(cbfPath_, ec)) cbf_.load(cbfPath_);
 }
 
-void App::saveCbfPath() {
+void App::saveConfig() {
     std::ofstream out(configPath_, std::ios::trunc);
     if (!out) return;
     out << "cbf_path=" << cbfPath_ << "\n";
+    const auto& t = variants::table();
+    if (targetIdx_ >= 0 && targetIdx_ < (int)t.size())
+        out << "amg_preset=" << t[targetIdx_].label << "\n";
 }
 
 void App::drawCbfPanel() {
@@ -885,11 +895,11 @@ void App::drawCbfPanel() {
         if (auto path = filedialog::openFile("Choose a CBF description file", "cbf")) {
             std::snprintf(cbfPath_, sizeof(cbfPath_), "%s", path->c_str());
             cbf_.load(cbfPath_);
-            if (cbf_.loaded()) saveCbfPath();
+            if (cbf_.loaded()) saveConfig();
         }
     }
     ImGui::SameLine();
-    if (ImGui::Button("Load CBF")) { if (cbfPath_[0]) { cbf_.load(cbfPath_); if (cbf_.loaded()) saveCbfPath(); } }
+    if (ImGui::Button("Load CBF")) { if (cbfPath_[0]) { cbf_.load(cbfPath_); if (cbf_.loaded()) saveConfig(); } }
     ImGui::EndDisabled();
 
     if (cbf_.loaded()) {
@@ -951,9 +961,27 @@ void App::drawTargetCombo() {
             if (ImGui::Selectable(t[i].label.c_str(), !targetOriginal_ && i == targetIdx_)) {
                 targetIdx_ = i;
                 targetOriginal_ = false;
+                saveConfig();   // remember this as the Basic tab's "AMG" preset
             }
         ImGui::EndCombo();
     }
+}
+
+// Basic tab: just ORIGINAL and the one remembered AMG preset. Which preset "AMG"
+// means is chosen in the Advanced tab's full list and persisted in config.txt.
+void App::drawBasicTargetCombo() {
+    const auto& t = variants::table();
+    std::string amgLabel = (targetIdx_ >= 0 && targetIdx_ < (int)t.size())
+                               ? t[targetIdx_].label : std::string("none set");
+    std::string preview = targetOriginal_ ? std::string("ORIGINAL") : ("AMG  -  " + amgLabel);
+    ImGui::SetNextItemWidth(260);
+    if (ImGui::BeginCombo("target", preview.c_str())) {
+        if (original_ && ImGui::Selectable("ORIGINAL", targetOriginal_)) targetOriginal_ = true;
+        std::string amgOpt = "AMG  -  " + amgLabel;
+        if (ImGui::Selectable(amgOpt.c_str(), !targetOriginal_)) targetOriginal_ = false;
+        ImGui::EndCombo();
+    }
+    ImGui::TextColored(theme::kMuted, "Which AMG preset is set in the Advanced tab.");
 }
 
 void App::requestWriteConfirm() {
@@ -997,7 +1025,7 @@ void App::drawBasicPanel() {
 
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::TextUnformatted("What to write:");
-    drawTargetCombo();
+    drawBasicTargetCombo();
     {
         auto tb = targetBytes();
         std::string hx = hexu::toHex(std::vector<uint8_t>(tb.begin(), tb.end()));

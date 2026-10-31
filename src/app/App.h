@@ -49,7 +49,8 @@ private:
     void drawWritePanel();
     void drawLogPanel();
     void drawKeyModal();
-    void drawTargetCombo();     // the target-preset dropdown, shared by both tabs
+    void drawTargetCombo();     // the full preset dropdown (Advanced)
+    void drawBasicTargetCombo();// ORIGINAL / AMG(remembered preset) only (Basic)
     void requestWriteConfirm(); // stage the write and open the confirm modal
     void drawWriteConfirmModal();
 
@@ -81,8 +82,8 @@ private:
     bool unlockBoth(); // helper run inside worker
     void refreshAutoKeyCoverage(); // recompute autoKeyCovered_ from identifiedSw_
     void startPreflight(); // one click: 0x1D0 backup + probe + rehearse, in order
-    void loadConfig();  // read config.txt in dataDir(): restore & auto-load last CBF
-    void saveCbfPath(); // persist the current CBF path to config.txt
+    void loadConfig();  // read config.txt: restore last CBF and chosen AMG preset
+    void saveConfig();  // persist the CBF path and chosen AMG preset to config.txt
     // Worker: extended session + signature check. Reads need no SecurityAccess;
     // only if the cluster refuses with 7F 23 33 does this fall back to unlocking.
     bool openForReads(Ic204Backup& io);
