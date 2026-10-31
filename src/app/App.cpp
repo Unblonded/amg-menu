@@ -1002,15 +1002,39 @@ void App::drawBasicPanel() {
     sectionTitle("AMG coding  0x1D0");
 
     bool connected = connected_.load() && !linkLost_.load();
+    bool haveDevice = deviceIdx_ >= 0 && deviceIdx_ < (int)devices_.size();
     if (!connected) {
-        ImGui::TextColored(theme::kWarn,
-            "Not connected. Open the Advanced tab to connect and identify the cluster.");
+        if (haveDevice)
+            ImGui::TextColored(theme::kMuted, "Adapter: %s", devices_[deviceIdx_].c_str());
+        else
+            ImGui::TextColored(theme::kWarn, "No adapter detected.");
+        ImGui::BeginDisabled(busy());
+        if (ImGui::SmallButton("Re-detect")) startDetect();
+        ImGui::SameLine();
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(busy() || !haveDevice);
+        if (ImGui::Button("Connect", ImVec2(120, 0))) {
+            transport_ = Transport::OpenPort2;
+            startConnect();
+        }
+        ImGui::EndDisabled();
     } else if (identifiedSw_.empty()) {
-        ImGui::TextColored(theme::kWarn,
-            "Connected, but no SW identified - run Identify in the Advanced tab.");
+        ImGui::TextColored(theme::kWarn, "Connected - click Identify to read the cluster.");
+        ImGui::BeginDisabled(busy());
+        if (ImGui::Button("Identify", ImVec2(120, 0))) {
+            vehicleConfirmed_ = true;              // attestation folded into this action
+            vehicleConfirmedAt_ = nowMs();
+            startIdentify();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        ImGui::EndDisabled();
     } else {
         ImGui::TextColored(theme::kGood, "Connected  -  SW %s %s", identifiedSw_.c_str(),
                            autoKeyCovered_ ? "(key ready)" : "(SW not in key table)");
+        ImGui::BeginDisabled(busy());
+        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        ImGui::EndDisabled();
     }
     float v = batteryV_.load();
     if (v > 0.0f) {
@@ -1018,10 +1042,6 @@ void App::drawBasicPanel() {
         ImGui::TextColored(vok ? theme::kGood : theme::kWarn, "Battery %.2f V%s", v,
                            vok ? "" : "  (outside write limits)");
     }
-
-    ImGui::Dummy(ImVec2(0, 6));
-    ImGui::Checkbox("Vehicle stationary, ignition on, engine running or charger on",
-                    &vehicleConfirmed_);
 
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::TextUnformatted("What to write:");
@@ -1040,12 +1060,21 @@ void App::drawBasicPanel() {
 
     ImGui::Dummy(ImVec2(0, 10));
 
-    // 1. Check: one-click backup + probe + rehearse.
+    ImGui::TextColored(theme::kMuted,
+        "Before Check: car stationary, ignition on, engine running or charger on.");
+
+    // 1. Check: one-click backup + probe + rehearse. Pressing it is also the
+    // operator attesting to the conditions on the line above.
     writegate::State ps = idle ? writeState(false) : writegate::State{};
-    ps.backupCoversCoding = ps.probed = ps.currentRecognized = ps.rehearsed = ps.armed = true;
+    ps.backupCoversCoding = ps.probed = ps.currentRecognized =
+        ps.rehearsed = ps.armed = ps.checklist = true;
     bool checkReady = idle && writegate::blocker(ps) == nullptr && (!useAutoKey_ || autoKeyCovered_);
     ImGui::BeginDisabled(!checkReady);
-    if (ImGui::Button("1.  Check", ImVec2(150, 44))) startPreflight();
+    if (ImGui::Button("1.  Check", ImVec2(150, 44))) {
+        vehicleConfirmed_ = true;              // attestation folded into Check
+        vehicleConfirmedAt_ = nowMs();
+        startPreflight();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextColored(theme::kMuted, "backs up 0x1D0, probes,\nthen rehearses the write");
@@ -1091,7 +1120,7 @@ void App::drawBasicPanel() {
 
     ImGui::Dummy(ImVec2(0, 10));
     ImGui::TextColored(theme::kMuted,
-        "Connect, identify, load a CBF or take a full backup in the Advanced tab.");
+        "Load a CBF, change the AMG preset or take a full backup in the Advanced tab.");
 }
 
 void App::drawCodingPanel() {
