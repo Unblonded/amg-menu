@@ -8,6 +8,8 @@ cmake-build-*/
 /backups/
 ic204_write_journal.log
 .ic204_key_lockout
+# per-user runtime config (remembers the last CBF path, etc.)
+config.txt
 
 # editor / OS
 .vscode/

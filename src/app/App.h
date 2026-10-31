@@ -77,6 +77,7 @@ private:
     std::string readSwId();    // worker: the 10-digit SW, or "" if none answers
     bool unlockBoth(); // helper run inside worker
     void refreshAutoKeyCoverage(); // recompute autoKeyCovered_ from identifiedSw_
+    void startPreflight(); // one click: 0x1D0 backup + probe + rehearse, in order
     void loadConfig();  // read config.txt in dataDir(): restore & auto-load last CBF
     void saveCbfPath(); // persist the current CBF path to config.txt
     // Worker: extended session + signature check. Reads need no SecurityAccess;

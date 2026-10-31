@@ -437,6 +437,88 @@ void App::startProbe() {
     }, "Probe coding (0x1D0)");
 }
 
+// One button that does the whole pre-write check in order: back up the 0x1D0
+// address, probe it against the chosen target, then rehearse the write (dry run).
+// Each step's own safeguards still apply, and it stops at the first failure.
+void App::startPreflight() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    // Everything a write needs must already hold, except the steps this action
+    // performs itself (backup / probe / current-recognized / rehearse), which are
+    // forced true here so the gate only checks the genuine prerequisites.
+    writegate::State s = writeState(false);
+    s.backupCoversCoding = s.probed = s.currentRecognized = s.rehearsed = s.armed = true;
+    if (const char* why = writegate::blocker(s)) { Log::instance().error(why); return; }
+    if (useAutoKey_ && !autoKeyCovered_) {
+        Log::instance().error("The embedded UnlockECU table has no key for SW " +
+                              (identifiedSw_.empty() ? std::string("(none identified)") : identifiedSw_) +
+                              "; switch to manual key entry.");
+        return;
+    }
+
+    std::string swTag    = identifiedSw_;
+    std::string dir      = backupDir_;
+    std::string origDir  = originalDir_;
+    auto        target   = targetBytes();
+    std::string tlabel   = targetLabel();
+    float       minVolts = writeMinVolts_;
+    rehearsed_           = false;
+    runOnWorker([this, swTag, dir, origDir, target, tlabel, minVolts]() {
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Pre-flight stopped: no active transport."); return; }
+        Relock relock{uds_};
+        Ic204Backup io(uds_);
+        if (!openForReads(io)) return;
+        Ic204Coding coder(uds_, io);
+
+        // 1) Back up the 0x1D0 address (9 bytes) and record the original.
+        auto bytes = coder.readStable(4, 50);
+        if (!bytes) { Log::instance().error("Pre-flight stopped: couldn't read 0x1D0 reliably."); return; }
+        try { fs::create_directories(dir); } catch (...) {}
+        std::string path = Ic204Coding::saveOldBytes(*bytes, dir, swTag, "saved");
+        if (path.empty()) { Log::instance().error("Pre-flight stopped: couldn't save the 9-byte backup."); return; }
+        lastCodingBackupPath_ = path;
+        backupCoversCoding_   = true;
+        Log::instance().info("  saved 0x1D0 (9 bytes): " + path);
+        rememberOriginal(io, swTag);
+
+        // 2) Probe: compare the live bytes against the chosen target.
+        CodingAnalyzer an(io);
+        coding_ = an.probe(tlabel, target);
+
+        // 3) Rehearse the write (dry run - nothing goes out at the wire).
+        uds_.enterExtendedSession();
+        if (std::string sw = readSwId(); sw != swTag) {
+            Log::instance().error("Pre-flight stopped: the cluster now reports SW '" + sw +
+                                  "', not " + swTag + ".");
+            return;
+        }
+        Ic204Coding::Request req;
+        req.target          = target;
+        req.expectedCurrent = coding_.current;
+        req.dir             = dir;
+        req.swTag           = swTag;
+        req.originalDir     = origDir;
+        req.dryRun          = true;
+        req.interlock = [t, minVolts]() -> std::string {
+            auto v = t->batteryVoltage();
+            if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
+            return "battery outside the limits in the write panel, or no reading.";
+        };
+        lastWrite_ = coder.writeCoding(req);      // writes stay off at the wire throughout
+        haveWriteResult_ = true;
+        if (lastWrite_.status == Ic204Coding::Result::Status::Rehearsed) {
+            rehearsedTarget_  = target;
+            rehearsedCurrent_ = coding_.current;
+            rehearsed_        = true;
+            Log::instance().good("Pre-flight passed: 0x1D0 backed up, probed, and rehearsal OK - "
+                                 "you can arm and write.");
+        } else {
+            Log::instance().warn("Pre-flight stopped at the rehearsal - see the result above; "
+                                 "nothing was written.");
+        }
+    }, "Pre-flight (backup + probe + rehearse)");
+}
+
 void App::startRehearsal() {
     if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
     writegate::State s = writeState(false);
@@ -982,13 +1064,28 @@ void App::drawWritePanel() {
         ImGui::TextColored(theme::kMuted, "Manual: the seed will be shown; paste the key yourself.");
     }
 
+    ImGui::Dummy(ImVec2(0, 6));
+    // One-click pre-flight: it does the backup, probe and rehearse itself, so it
+    // needs only the prerequisites it can't produce (connection, checklist, SW,
+    // adapter, voltage, key coverage).
+    writegate::State ps = ws;
+    ps.backupCoversCoding = ps.probed = ps.currentRecognized = ps.rehearsed = ps.armed = true;
+    bool preflightReady = idle && writegate::blocker(ps) == nullptr &&
+                          (!useAutoKey_ || autoKeyCovered_);
+    ImGui::BeginDisabled(!preflightReady);
+    if (ImGui::Button("Pre-flight check (backup + probe + rehearse)", ImVec2(320, 32)))
+        startPreflight();
+    ImGui::EndDisabled();
+    ImGui::TextColored(theme::kMuted,
+                       "One click before arming: backs up 0x1D0, probes, then rehearses.");
+
     ImGui::Dummy(ImVec2(0, 4));
     writegate::State ds = ws;
     ds.rehearsed = ds.armed = true;
     ImGui::BeginDisabled(!idle || writegate::blocker(ds) != nullptr);
-    if (ImGui::Button("Rehearse (sends no write)", ImVec2(200, 28))) startRehearsal();
+    if (ImGui::Button("Rehearse only (sends no write)", ImVec2(200, 28))) startRehearsal();
     ImGui::EndDisabled();
-    ImGui::TextColored(theme::kMuted, "Runs every check a write would, then stops.");
+    ImGui::TextColored(theme::kMuted, "Or run the steps yourself; this just rehearses.");
 
     ImGui::Dummy(ImVec2(0, 4));
     if (ImGui::Checkbox("Arm writing (one write; lapses after 2 minutes)", &writeArmed_))
