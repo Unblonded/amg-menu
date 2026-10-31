@@ -13,6 +13,24 @@
 //
 // 0xFF across the field means the configuration is cleared/off. Eight-byte
 // presets are padded with 0xFF to a 9-byte compare window.
+//
+// IMPORTANT — what these bytes do (and don't):
+//  * The physical pod count (3-pot vs 5-pot) is the cluster HARDWARE. These
+//    bytes do NOT change it — the same value renders in whatever pod layout the
+//    cluster physically has. So the "5POT"/"3POT" in the labels below is only
+//    how a value looked on one person's hardware; it is NOT a guarantee. Treat
+//    the labels as nicknames, not promises.
+//  * The bytes toggle FEATURES/MODES, not layout. byte0 = 0x20 turns on the
+//    color + AIRMATIC feature set; the cluster then draws it in its own layout.
+//    byte0 is a mode selector, not additive bits (air = 0x20, non-air mini =
+//    0x40; 0x60 is a separate mode, NOT "0x40 + an air bit").
+//  * Consequence: AIRMATIC shows only when byte0 = 0x20. The COLOR_3POT* values
+//    (byte0 0x40/0x60) do not enable airmatic even though one is named "_AIR".
+//    CONFIRMED on a W218 CLS (3-pot hardware): writing COLOR_5POT_AIR4
+//    (20 60 ...) renders 3-pot dials WITH airmatic — i.e. you get both.
+//
+// Labels are intentionally left unchanged so remembered presets and the byte
+// matcher keep working; the comments carry the real meaning.
 namespace variants {
 
 struct Preset {
@@ -35,13 +53,16 @@ inline const std::vector<Preset>& table() {
         {"MONO_FULL_V2",            p8(0xFC, 0xFF), false},
         {"MONO_FULL_V3",            p8(0x60, 0xFF), false},
         {"MONO_MINI",               p8(0x40, 0xFF), false},
-        {"MONO_MINI_AIR",           p8(0x20, 0xFF), false},
+        {"MONO_MINI_AIR",           p8(0x20, 0xFF), false}, // byte0 0x20 = airmatic mode
         {"COLOR_5POT_V1",           p8(0x60, 0xFF), false},
         {"COLOR_5POT_V2",           p8(0x10, 0x20), false},
+        // byte0 0x20 = color + AIRMATIC feature set on (pod layout stays hardware).
         {"COLOR_5POT_AIR1",         p8(0x20, 0x10), false},
         {"COLOR_5POT_AIR2",         p8(0x20, 0x30), false},
         {"COLOR_5POT_AIR3",         p8(0x20, 0x40), false},
-        {"COLOR_5POT_AIR4",         p8(0x20, 0x60), false},
+        {"COLOR_5POT_AIR4",         p8(0x20, 0x60), false}, // CONFIRMED on W218 CLS: 3-pot dials + airmatic
+        // byte0 0x40/0x60 = airmatic OFF. These show 3-pot but NO airmatic,
+        // despite "_AIR" in the name. Keep the names; the comment is the truth.
         {"COLOR_3POT",              p9(0x60,0xE3,0x0A,0x64,0x78,0x40,0xA0,0xE0,0x00), true},
         {"COLOR_3POT_AIR",          p9(0x40,0xE3,0x0A,0x64,0x78,0x40,0xA0,0xE0,0x00), true},
     };
