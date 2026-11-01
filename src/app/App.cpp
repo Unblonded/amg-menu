@@ -48,10 +48,12 @@ App::App() {
     uds_.setSeedKeyProvider(provider_.get());
     uds_.setLockoutFile(dataDir + "/.ic204_key_lockout");
     devices_ = SerialPort::list();
-    // Default target to the AIRMATIC 3-pot colour preset if present.
+    // Default the Basic "AMG" target to COLOR_5POT_AIR4 (20 60) — the value
+    // confirmed on-car to give the airmatic display (byte0 0x20). A stored
+    // amg_preset in config.txt still overrides this in loadConfig() below.
     const auto& t = variants::table();
     for (size_t i = 0; i < t.size(); ++i)
-        if (t[i].label == "COLOR_3POT_AIR") { targetIdx_ = static_cast<int>(i); break; }
+        if (t[i].label == "COLOR_5POT_AIR4") { targetIdx_ = static_cast<int>(i); break; }
     Log::instance().info("amg-menu ready. Read-only by default; the 0x1D0 coding write is off until armed.");
     loadConfig();   // restore and auto-load the last CBF used, if it still exists
     voltThread_ = std::thread([this] { pollVoltage(); });
