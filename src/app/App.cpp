@@ -278,7 +278,7 @@ void App::startConnect() {
         cfg.rxId    = *rx;
         cfg.canBaud = canBaud_;
         runOnWorker([this, dev, cfg]() {
-            if (op_.open(dev, cfg)) { active_ = &op_; uds_.setTransport(&op_); connected_.store(true); }
+            if (op_.open(dev, cfg)) { active_ = &op_; uds_.setTransport(&op_); connected_.store(true); justConnected_.store(true); }
             else connected_.store(false);
         }, "Connect (OpenPort 2.0)");
     } else {
@@ -288,7 +288,7 @@ void App::startConnect() {
         std::snprintf(b, sizeof(b), "%03X", *rx); cfg.rxFilter = b;
         int baud = baud_;
         runOnWorker([this, dev, cfg, baud]() {
-            if (elm_.connect(dev, baud, cfg)) { active_ = &elm_; uds_.setTransport(&elm_); connected_.store(true); }
+            if (elm_.connect(dev, baud, cfg)) { active_ = &elm_; uds_.setTransport(&elm_); connected_.store(true); justConnected_.store(true); }
             else connected_.store(false);
         }, "Connect (ELM327)");
     }
@@ -718,26 +718,79 @@ static void sectionTitle(const char* s) {
     ImGui::Dummy(ImVec2(0, 3));
 }
 
-// The "/////AMG ..." wordmark, a nod to the Affalterbach mark: amber slashes then
-// the model/preset name in bright text. Display only; never touches the bytes.
-static void amgWordmark(const std::string& nice, float scale = 1.5f) {
+// The Affalterbach slash cluster, drawn as vector art so it matches the real
+// emblem: a solid leading block, then slashes graduating thin -> thick, all with
+// the logo's forward italic shear. Returns the horizontal width it consumed.
+// Display only; never touches the bytes.
+static constexpr float kAmgSlant = 0.55f;     // shear, as a fraction of height
+static float drawAmgSlashes(ImDrawList* dl, ImVec2 o, float h, ImU32 col) {
+    float x = o.x, y0 = o.y, y1 = o.y + h;
+    const float slant = h * kAmgSlant;        // forward lean
+    auto bar = [&](float w) {
+        dl->AddQuadFilled(ImVec2(x + slant, y0), ImVec2(x + slant + w, y0),
+                          ImVec2(x + w, y1), ImVec2(x, y1), col);
+        x += w;
+    };
+    struct WG { float w, g; };               // bar width, trailing gap (x h)
+    static const WG seq[] = {                 // 5 bars, thick -> thin
+        {0.62f, 0.14f},                       // thick solid leading block
+        {0.30f, 0.14f},                       // then slashes step thinner ->
+        {0.22f, 0.13f},
+        {0.15f, 0.13f},
+        {0.10f, 0.0f},
+    };
+    for (const WG& e : seq) { bar(e.w * h); x += e.g * h; }
+    return (x - o.x) + slant;
+}
+
+// Draw a string in a given font with manual letter-spacing (tracking), the way
+// the car's rear badge letters sit apart. One layout item; SameLine works after.
+static void trackedText(ImFont* font, const char* s, const ImVec4& col,
+                        float scale, float track) {
+    if (font) ImGui::PushFont(font);
     ImGui::SetWindowFontScale(scale);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
-    ImGui::TextUnformatted("/////");
-    ImGui::PopStyleColor();
-    ImGui::SameLine(0, 8);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::rgb(0xF6, 0xF7, 0xFB));
-    ImGui::TextUnformatted(nice.c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::BeginGroup();
+    bool first = true;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        if (!first) ImGui::SameLine(0, track);
+        first = false;
+        char buf[2] = { (char)*p, 0 };
+        ImGui::TextUnformatted(buf);
+    }
+    ImGui::EndGroup();
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(1.0f);
+    if (font) ImGui::PopFont();
+}
+
+// The "/////AMG ..." wordmark: the vector slash emblem followed by the preset /
+// model name in the badge display font. Display only; never touches the bytes.
+static void amgWordmark(const std::string& nice, float scale = 1.25f) {
+    // Measure the name's "A" so the emblem matches its cap height and baseline.
+    ImFont* bf = theme::gBadgeFont;
+    if (bf) ImGui::PushFont(bf);
+    ImGui::SetWindowFontScale(scale);
+    float lh = ImGui::GetTextLineHeight();
+    float k  = ImGui::GetFontSize() / ImGui::GetFont()->FontSize;
+    const ImFontGlyph* a = ImGui::GetFont()->FindGlyph('A');
+    float capTop = a->Y0 * k, h = (a->Y1 - a->Y0) * k;
+    ImGui::SetWindowFontScale(1.0f);
+    if (bf) ImGui::PopFont();
+
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float emblemW = drawAmgSlashes(dl, ImVec2(p.x, p.y + capTop), h, ImGui::GetColorU32(theme::kAccent));
+    // Tuck the "A" under the last slash, its leg running parallel to the shear,
+    // with a clear gap after it. Other letters have no leg to tuck under.
+    if (!nice.empty() && nice[0] == 'A') emblemW -= h * kAmgSlant;
+    ImGui::Dummy(ImVec2(emblemW, lh));
+    ImGui::SameLine(0, h * 0.30f);
+    trackedText(bf, nice.c_str(), theme::rgb(0xF6, 0xF7, 0xFB), scale, 2.0f);
 }
 
 void App::drawHeaderBar() {
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
-    ImGui::SetWindowFontScale(1.45f);
-    ImGui::TextUnformatted("AMG-MENU");
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::PopStyleColor();
+    trackedText(theme::gBadgeFont, "AMG-MENU", theme::kAccent, 1.2f, 2.0f);
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(theme::kMuted, "   IC204 EEPROM backup + coding probe");
@@ -799,26 +852,33 @@ void App::drawConnectionPanel() {
     ImGui::EndDisabled();
     if (!detecting && detected_.kind != adapter_detect::Result::Kind::None)
         ImGui::TextColored(theme::kMuted, "  auto-detected: %s", detected_.description.c_str());
-    else if (!detecting && detectRan_ && !haveDevice)
-        ImGui::TextColored(theme::kMuted, "  Plug the adapter in (pair it first if Bluetooth), "
-                                          "then Re-detect - or set it under Manual settings.");
+    else if (!detecting && detectRan_ && !haveDevice) {
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
+        ImGui::TextWrapped("Plug the adapter in (pair it first if Bluetooth), "
+                           "then Re-detect - or set it under Manual settings.");
+        ImGui::PopStyleColor();
+    }
 
     ImGui::Dummy(ImVec2(0, 2));
     if (!connected_.load()) {
         ImGui::BeginDisabled(busy() || !haveDevice);
-        if (ImGui::Button("Connect", ImVec2(120, 0))) startConnect();
+        if (ImGui::Button("Connect", ImVec2(150, 0))) startConnect();
         ImGui::EndDisabled();
     } else {
-        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        if (ImGui::Button("Disconnect", ImVec2(150, 0))) startDisconnect();
         ImGui::SameLine();
         ImGui::BeginDisabled(busy() || !vehicleConfirmed_);
-        if (ImGui::Button("Identify SW", ImVec2(120, 0))) startIdentify();
+        if (ImGui::Button("Identify SW", ImVec2(150, 0))) startIdentify();
         ImGui::EndDisabled();
     }
     if (!busy() && !identifiedSw_.empty()) { // worker may be writing it while busy
         ImGui::SameLine();
         ImGui::TextColored(theme::kGood, "SW %s", identifiedSw_.c_str());
     }
+    ImGui::Checkbox("Auto-identify on connect", &autoIdentify_);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Read the cluster SW0 automatically once a link comes up.\n"
+                          "Read-only; the write path keeps its own checks.");
 
     if (!ImGui::TreeNode("Manual settings")) { ImGui::Dummy(ImVec2(0, 6)); return; }
     ImGui::BeginDisabled(busy() || connected_.load());
@@ -907,7 +967,7 @@ void App::saveConfig() {
 
 void App::drawCbfPanel() {
     sectionTitle("CBF description file");
-    ImGui::SetNextItemWidth(300);
+    ImGui::SetNextItemWidth(-250);
     ImGui::InputTextWithHint("##cbf", "path to .cbf", cbfPath_, sizeof(cbfPath_));
     ImGui::SameLine();
     ImGui::BeginDisabled(busy());
@@ -924,8 +984,7 @@ void App::drawCbfPanel() {
 
     if (cbf_.loaded()) {
         const auto& in = cbf_.info();
-        ImGui::TextColored(theme::kMuted, "%s  -  %zu bytes,  %zu identifiers",
-                           in.cbfName.c_str(), in.sizeBytes, in.identifiers.size());
+        ImGui::TextColored(theme::kMuted, "%s", in.summary.c_str());
         if (!in.identifiers.empty() && ImGui::TreeNode("Part-number identifiers")) {
             for (const auto& id : in.identifiers) ImGui::BulletText("%s", id.c_str());
             ImGui::TreePop();
@@ -942,9 +1001,9 @@ void App::drawActionsPanel() {
         vehicleConfirmedAt_ = nowMs();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(busy() || !connected_.load() || !vehicleConfirmed_);
-    if (ImGui::Button("Full EEPROM backup", ImVec2(180, 34))) startBackup();
+    if (ImGui::Button("Full EEPROM backup", ImVec2(0, 34))) startBackup();
     ImGui::SameLine();
-    if (ImGui::Button("Probe coding 0x1D0", ImVec2(180, 34))) startProbe();
+    if (ImGui::Button("Probe coding 0x1D0", ImVec2(0, 34))) startProbe();
     ImGui::EndDisabled();
 
     ImGui::BeginDisabled(busy());
@@ -979,7 +1038,7 @@ void App::drawTargetCombo() {
     std::string preview = targetOriginal_
         ? std::string("ORIGINAL  -  stock (all FF)")
         : (lab + "  -  " + variants::friendlyName(lab));
-    ImGui::SetNextItemWidth(360);
+    ImGui::SetNextItemWidth(-170);
     if (ImGui::BeginCombo("target preset", preview.c_str())) {
         if (original_ && ImGui::Selectable("ORIGINAL  -  stock (all FF)", targetOriginal_))
             targetOriginal_ = true;
@@ -1042,7 +1101,7 @@ void App::drawBasicPanel() {
         ImGui::SameLine();
         ImGui::EndDisabled();
         ImGui::BeginDisabled(busy() || !haveDevice);
-        if (ImGui::Button("Connect", ImVec2(120, 0))) {
+        if (ImGui::Button("Connect", ImVec2(150, 0))) {
             transport_ = Transport::OpenPort2;
             startConnect();
         }
@@ -1050,19 +1109,19 @@ void App::drawBasicPanel() {
     } else if (identifiedSw_.empty()) {
         ImGui::TextColored(theme::kWarn, "Connected - click Identify to read the cluster.");
         ImGui::BeginDisabled(busy());
-        if (ImGui::Button("Identify", ImVec2(120, 0))) {
+        if (ImGui::Button("Identify", ImVec2(150, 0))) {
             vehicleConfirmed_ = true;              // attestation folded into this action
             vehicleConfirmedAt_ = nowMs();
             startIdentify();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        if (ImGui::Button("Disconnect", ImVec2(150, 0))) startDisconnect();
         ImGui::EndDisabled();
     } else {
         ImGui::TextColored(theme::kGood, "Connected  -  SW %s %s", identifiedSw_.c_str(),
                            autoKeyCovered_ ? "(key ready)" : "(SW not in key table)");
         ImGui::BeginDisabled(busy());
-        if (ImGui::Button("Disconnect", ImVec2(120, 0))) startDisconnect();
+        if (ImGui::Button("Disconnect", ImVec2(150, 0))) startDisconnect();
         ImGui::EndDisabled();
     }
     float v = batteryV_.load();
@@ -1071,6 +1130,7 @@ void App::drawBasicPanel() {
         ImGui::TextColored(vok ? theme::kGood : theme::kWarn, "Battery %.2f V%s", v,
                            vok ? "" : "  (outside write limits)");
     }
+    ImGui::Checkbox("Auto-identify on connect", &autoIdentify_);
 
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::Separator();
@@ -1222,7 +1282,7 @@ void App::drawCodingPanel() {
     // Standalone read-only backup of just the 9 coding bytes.
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::BeginDisabled(busy() || !connected_.load() || !vehicleConfirmed_);
-    if (ImGui::Button("Backup 0x1D0 (9 bytes)", ImVec2(200, 28))) startBackupCoding();
+    if (ImGui::Button("Backup 0x1D0 (9 bytes)", ImVec2(0, 28))) startBackupCoding();
     ImGui::EndDisabled();
     if (!lastCodingBackupPath_.empty() && !busy())
         ImGui::TextColored(theme::kGood, "Saved: %s", lastCodingBackupPath_.c_str());
@@ -1298,7 +1358,7 @@ void App::drawWritePanel() {
     writegate::State ds = ws;
     ds.rehearsed = ds.armed = true;
     ImGui::BeginDisabled(!idle || writegate::blocker(ds) != nullptr);
-    if (ImGui::Button("Rehearse (sends no write)", ImVec2(200, 28))) startRehearsal();
+    if (ImGui::Button("Rehearse (sends no write)", ImVec2(0, 28))) startRehearsal();
     ImGui::EndDisabled();
     ImGui::TextColored(theme::kMuted, "Runs every check a write would, then stops. "
                        "(The Basic tab does backup + probe + rehearse in one click.)");
@@ -1316,14 +1376,14 @@ void App::drawWritePanel() {
     ImGui::BeginDisabled(!canWrite);
     ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
     if (ImGui::Button(targetOriginal_ ? "Write original 0x1D0..." : "Write preset 0x1D0...",
-                      ImVec2(200, 30)))
+                      ImVec2(0, 30)))
         requestWriteConfirm();
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
     ImGui::SameLine();
     // Restore writes bytes loaded from a saved file, through the same gated path.
     ImGui::BeginDisabled(!canRestore);
-    if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(220, 30))) openRestoreDialog();
+    if (ImGui::Button("Restore 0x1D0 from file...", ImVec2(0, 30))) openRestoreDialog();
     ImGui::EndDisabled();
     ImGui::TextColored(theme::kMuted, "preset: %s", targetLabel().c_str());
 
@@ -1391,7 +1451,7 @@ void App::drawWriteConfirmModal() {
     ImGui::PushStyleColor(ImGuiCol_Button,        theme::kError);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::rgb(0xD8, 0x55, 0x49));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::rgb(0xC2, 0x46, 0x3B));
-    if (ImGui::Button(confirmLabel.c_str(), ImVec2(230, 42))) {
+    if (ImGui::Button(confirmLabel.c_str(), ImVec2(0, 42))) {
         writeConfirm_[0] = 0;
         ImGui::CloseCurrentPopup();
         startWriteCoding();
@@ -1409,8 +1469,7 @@ void App::drawLogPanel() {
     static bool autoscroll = true;
     ImGui::Checkbox("auto-scroll", &autoscroll);
 
-    ImGui::BeginChild("logscroll", ImVec2(0, 0), true,
-                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::BeginChild("logscroll", ImVec2(0, 0), true);
     auto entries = Log::instance().snapshot();
     for (const auto& e : entries) {
         ImVec4 c = theme::kMuted;
@@ -1428,7 +1487,9 @@ void App::drawLogPanel() {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Text, c);
+        ImGui::PushTextWrapPos(0.0f);   // wrap long lines at the panel's right edge
         ImGui::TextUnformatted((std::string(tag) + e.text).c_str());
+        ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
     }
     if (autoscroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 40)
@@ -1482,7 +1543,7 @@ void App::drawKeyModal() {
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Abort unlock", ImVec2(130, 0))) {
+        if (ImGui::Button("Abort unlock", ImVec2(170, 0))) {
             keyError_.clear();
             std::lock_guard<std::mutex> lk(kx_.m);
             kx_.cancelled = true;
@@ -1503,6 +1564,18 @@ void App::draw() {
         original_ = pendingOriginal_;
     }
     expireConfirmations();
+    // Auto-identify: once a connection has come up and the connect worker is idle,
+    // run the read-only Identify by itself. It folds in the vehicle attestation the
+    // same way the Basic "Identify" button does; the write path keeps its own gates
+    // (fresh checklist, rehearsal, arm, volts) regardless.
+    if (justConnected_.load() && !busy()) {
+        justConnected_.store(false);
+        if (autoIdentify_ && connected_.load() && identifiedSw_.empty()) {
+            if (!vehicleConfirmed_) { vehicleConfirmed_ = true; vehicleConfirmedAt_ = nowMs(); }
+            Log::instance().info("Auto-identify: reading the cluster SW0...");
+            startIdentify();
+        }
+    }
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
@@ -1517,6 +1590,7 @@ void App::draw() {
     if (leftW < 380) leftW = 380;
 
     ImGui::BeginChild("left", ImVec2(leftW, 0), true);
+    ImGui::PushTextWrapPos(0.0f);  // the wide font would run past the panel edge
     if (ImGui::BeginTabBar("tabs")) {
         ImGuiTabItemFlags bf = selectTab_ == 0 ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags af = selectTab_ == 1 ? ImGuiTabItemFlags_SetSelected : 0;
@@ -1539,6 +1613,7 @@ void App::draw() {
     // either tab triggers the same modal; the buttons only set wantWriteConfirm_.
     if (wantWriteConfirm_) { wantWriteConfirm_ = false; ImGui::OpenPopup("Confirm coding write"); }
     drawWriteConfirmModal();
+    ImGui::PopTextWrapPos();
     ImGui::EndChild();
 
     ImGui::SameLine();

@@ -144,6 +144,8 @@ private:
     int                            targetIdx_   = 0; // index into variant table
     bool                           targetOriginal_ = false; // ORIGINAL chosen instead
     int                            selectTab_   = -1; // one-shot: force Basic(0)/Advanced(1)
+    bool                           autoIdentify_ = true; // identify once a link comes up
+    std::atomic<bool>              justConnected_{false}; // connect worker -> UI, one-shot
     std::optional<std::array<uint8_t, 9>> original_;     // UI thread
     std::mutex                     originalMtx_;
     std::optional<std::array<uint8_t, 9>> pendingOriginal_; // worker -> UI, in draw()

@@ -17,7 +17,10 @@ public:
         std::string path;
         size_t      sizeBytes = 0;
         bool        looksLikeCbf = false;
-        std::string cbfName;                 // best-guess container/ECU name
+        std::string cbfName;                 // ECU name, else the file name
+        std::string version;                 // e.g. IC_204.6.1.14, may be empty
+        size_t      variantCount = 0;        // ECU variants the file describes
+        std::string summary;                 // one line, for the UI and the log
         std::vector<std::string> identifiers; // candidate SW part numbers (10-digit)
         std::vector<std::string> strings;     // notable ASCII strings (for display)
     };

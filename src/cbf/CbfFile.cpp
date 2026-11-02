@@ -1,5 +1,6 @@
 #include "cbf/CbfFile.h"
 #include "util/Log.h"
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <cctype>
@@ -50,6 +51,15 @@ static std::vector<std::string> extractPartNumbers(const std::vector<std::string
     return out;
 }
 
+// The text of the first <tag>...</tag> in s, or "" if there is none.
+static std::string xmlValue(const std::string& s, const std::string& tag) {
+    size_t at = s.find("<" + tag + ">");
+    if (at == std::string::npos) return {};
+    at += tag.size() + 2;
+    size_t end = s.find('<', at);
+    return end == std::string::npos ? std::string() : s.substr(at, end - at);
+}
+
 bool CbfFile::load(const std::string& path) {
     info_ = Info{};
     info_.path = path;
@@ -95,19 +105,32 @@ bool CbfFile::load(const std::string& path) {
             up.find("CBF") != std::string::npos || up.find("CL204") != std::string::npos ||
             up.find("IPC") != std::string::npos) {
             if (info_.strings.size() < 64) info_.strings.push_back(s);
-            if (info_.cbfName.empty() && (up.find("IC2") != std::string::npos ||
-                                          up.find("KOMBI") != std::string::npos))
-                info_.cbfName = s;
+        }
+        // The header carries an XML selection list; it names the ECU and variants.
+        if (info_.cbfName.empty() && s.find("<EcuName>") != std::string::npos) {
+            info_.cbfName = xmlValue(s, "EcuName");
+            info_.version = xmlValue(s, "VersionName");
+            const std::string tag = "<VariantName>";
+            for (size_t at = s.find(tag); at != std::string::npos; at = s.find(tag, at + 1))
+                ++info_.variantCount;
         }
     }
 
     info_.looksLikeCbf = extOk || !info_.identifiers.empty() || !info_.strings.empty();
     if (info_.cbfName.empty())
-        info_.cbfName = lower.substr(lower.find_last_of('/') + 1);
+        info_.cbfName = std::filesystem::path(path).filename().string();
 
-    Log::instance().good("CBF loaded: " + info_.cbfName + "  (" +
-        std::to_string(info_.sizeBytes) + " bytes, " +
-        std::to_string(info_.identifiers.size()) + " part-number identifiers)");
+    char mb[32];
+    std::snprintf(mb, sizeof(mb), "%.1f MB", info_.sizeBytes / (1024.0 * 1024.0));
+    info_.summary = info_.cbfName;
+    if (!info_.version.empty() && info_.version != info_.cbfName)
+        info_.summary += " (" + info_.version + ")";
+    info_.summary += std::string("  -  ") + mb;
+    if (info_.variantCount) info_.summary += ", " + std::to_string(info_.variantCount) + " variants";
+    size_t parts = info_.identifiers.size();
+    info_.summary += ", " + std::to_string(parts) + (parts == 1 ? " part number" : " part numbers");
+
+    Log::instance().good("CBF loaded: " + info_.summary);
     return info_.looksLikeCbf;
 }
 

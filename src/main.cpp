@@ -25,7 +25,7 @@ int main() {
 #endif
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
 
-    GLFWwindow* win = glfwCreateWindow(1180, 760, "amg-menu - IC204 backup & probe", nullptr, nullptr);
+    GLFWwindow* win = glfwCreateWindow(1320, 860, "amg-menu - IC204 backup & probe", nullptr, nullptr);
     if (!win) { std::fprintf(stderr, "window creation failed\n"); glfwTerminate(); return 1; }
     glfwMakeContextCurrent(win);
     glfwSwapInterval(1); // vsync
@@ -35,7 +35,9 @@ int main() {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // don't litter an imgui.ini next to the binary
     theme::apply();
-    theme::loadMonoFont(io);  // SF Mono / Menlo / DejaVu; falls back to built-in
+    theme::loadMonoFont(io);  // SF Mono / Menlo / DejaVu; the UI default
+    theme::loadBadgeFont(io); // embedded badge face for the AMG wordmark / title
+    io.FontGlobalScale = 0.5f; // both are rasterised at 2x for Retina
 
     ImGui_ImplGlfw_InitForOpenGL(win, true);
     ImGui_ImplOpenGL3_Init("#version 150");

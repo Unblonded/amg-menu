@@ -49,6 +49,14 @@ target_link_libraries(imgui PUBLIC glfw)
 
 find_package(OpenGL REQUIRED)
 
+# ---- embedded UI font: turned into a C array so no install path is needed ----
+set(UI_FONT ${CMAKE_SOURCE_DIR}/assets/fonts/Michroma-Regular.ttf)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${UI_FONT})
+file(READ ${UI_FONT} UI_FONT_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1," UI_FONT_BYTES "${UI_FONT_HEX}")
+file(WRITE ${CMAKE_BINARY_DIR}/generated/MichromaFont.h
+    "#pragma once\ninline const unsigned char kMichromaTtf[] = {${UI_FONT_BYTES}};\n")
+
 # ---- application ----
 add_executable(amg-menu MACOSX_BUNDLE
     src/main.cpp
@@ -77,7 +85,7 @@ set_source_files_properties(cmake/amg-menu.icns PROPERTIES
     MACOSX_PACKAGE_LOCATION "Resources")
 set_target_properties(amg-menu PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/cmake/Info.plist.in)
-target_include_directories(amg-menu PRIVATE src)
+target_include_directories(amg-menu PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(amg-menu PRIVATE imgui OpenGL::GL)
 target_compile_definitions(amg-menu PRIVATE GL_SILENCE_DEPRECATION)
 
