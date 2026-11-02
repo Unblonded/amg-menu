@@ -49,6 +49,10 @@ inline std::array<uint8_t, 9> p9(uint8_t a, uint8_t b, uint8_t c, uint8_t d,
 
 inline const std::vector<Preset>& table() {
     static const std::vector<Preset> t = {
+        // Cleared coding: all 0xFF. Writing this turns the AMG display OFF and
+        // returns the cluster to its stock, un-coded dials. Always selectable.
+        // (All lookups here are by label, so its position in the list is free.)
+        {"OFF",                     p8(0xFF, 0xFF), false},
         {"MONO_FULL_V1",            p8(0x10, 0x20), false},
         {"MONO_FULL_V2",            p8(0xFC, 0xFF), false},
         {"MONO_FULL_V3",            p8(0x60, 0xFF), false},
@@ -109,6 +113,7 @@ inline const Preset* byLabel(const std::string& label) {
 inline std::string friendlyName(const std::string& label) {
     struct Nice { const char* label; const char* nice; };
     static const Nice kNice[] = {
+        {"OFF",             "cleared (all FF)"},     // stock, no AMG coding
         {"COLOR_5POT_AIR4", "AMG CLS W218"},        // confirmed good on the W218
         {"COLOR_5POT_AIR1", "AMG Color airmatic I"},
         {"COLOR_5POT_AIR2", "AMG Color airmatic II"},
