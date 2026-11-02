@@ -103,4 +103,28 @@ inline const Preset* byLabel(const std::string& label) {
     return nullptr;
 }
 
+// A friendly, human display name for a preset. DISPLAY ONLY — the stable `label`
+// is still what remembered presets, config.txt and the byte matcher key on; this
+// never feeds the write path. Falls back to the raw label when unmapped.
+inline std::string friendlyName(const std::string& label) {
+    struct Nice { const char* label; const char* nice; };
+    static const Nice kNice[] = {
+        {"COLOR_5POT_AIR4", "AMG CLS W218"},        // confirmed good on the W218
+        {"COLOR_5POT_AIR1", "AMG Color airmatic I"},
+        {"COLOR_5POT_AIR2", "AMG Color airmatic II"},
+        {"COLOR_5POT_AIR3", "AMG Color airmatic III"},
+        {"COLOR_5POT_V1",   "AMG Color sport"},
+        {"COLOR_5POT_V2",   "AMG Color basic"},
+        {"COLOR_3POT",      "AMG 3-pot"},
+        {"COLOR_3POT_AIR",  "AMG 3-pot plus"},
+        {"MONO_MINI_AIR",   "AMG Mono airmatic"},
+        {"MONO_MINI",       "AMG Mono sport"},
+        {"MONO_FULL_V1",    "AMG Mono basic I"},
+        {"MONO_FULL_V2",    "AMG Mono basic II"},
+        {"MONO_FULL_V3",    "AMG Mono full"},
+    };
+    for (const auto& n : kNice) if (label == n.label) return n.nice;
+    return label;
+}
+
 } // namespace variants

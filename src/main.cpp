@@ -35,6 +35,7 @@ int main() {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // don't litter an imgui.ini next to the binary
     theme::apply();
+    theme::loadMonoFont(io);  // SF Mono / Menlo / DejaVu; falls back to built-in
 
     ImGui_ImplGlfw_InitForOpenGL(win, true);
     ImGui_ImplOpenGL3_Init("#version 150");

@@ -708,21 +708,39 @@ void App::openRestoreDialog() {
 // ---------------------------------------------------------------- UI
 
 static void sectionTitle(const char* s) {
+    ImGui::Dummy(ImVec2(0, 2));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
+    ImGui::SetWindowFontScale(1.08f);
     ImGui::TextUnformatted(s);
+    ImGui::SetWindowFontScale(1.0f);
     ImGui::PopStyleColor();
     ImGui::Separator();
-    ImGui::Dummy(ImVec2(0, 2));
+    ImGui::Dummy(ImVec2(0, 3));
+}
+
+// The "/////AMG ..." wordmark, a nod to the Affalterbach mark: amber slashes then
+// the model/preset name in bright text. Display only; never touches the bytes.
+static void amgWordmark(const std::string& nice, float scale = 1.5f) {
+    ImGui::SetWindowFontScale(scale);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
+    ImGui::TextUnformatted("/////");
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0, 8);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::rgb(0xF6, 0xF7, 0xFB));
+    ImGui::TextUnformatted(nice.c_str());
+    ImGui::PopStyleColor();
+    ImGui::SetWindowFontScale(1.0f);
 }
 
 void App::drawHeaderBar() {
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
-    ImGui::SetWindowFontScale(1.25f);
+    ImGui::SetWindowFontScale(1.45f);
     ImGui::TextUnformatted("AMG-MENU");
     ImGui::SetWindowFontScale(1.0f);
     ImGui::PopStyleColor();
     ImGui::SameLine();
-    ImGui::TextColored(theme::kMuted, "  IC204 EEPROM backup + coding probe");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(theme::kMuted, "   IC204 EEPROM backup + coding probe");
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - 330);
     if (connected_.load()) {
         // Battery at OBD pin 16, measured by the adapter.
@@ -956,15 +974,23 @@ void App::drawActionsPanel() {
 
 void App::drawTargetCombo() {
     const auto& t = variants::table();
-    ImGui::SetNextItemWidth(220);
-    if (ImGui::BeginCombo("target preset", targetLabel().c_str())) {
-        if (original_ && ImGui::Selectable("ORIGINAL", targetOriginal_)) targetOriginal_ = true;
-        for (int i = 0; i < (int)t.size(); ++i)
-            if (ImGui::Selectable(t[i].label.c_str(), !targetOriginal_ && i == targetIdx_)) {
+    std::string lab = (targetIdx_ >= 0 && targetIdx_ < (int)t.size())
+                          ? t[targetIdx_].label : std::string("none");
+    std::string preview = targetOriginal_
+        ? std::string("ORIGINAL  -  stock (all FF)")
+        : (lab + "  -  " + variants::friendlyName(lab));
+    ImGui::SetNextItemWidth(360);
+    if (ImGui::BeginCombo("target preset", preview.c_str())) {
+        if (original_ && ImGui::Selectable("ORIGINAL  -  stock (all FF)", targetOriginal_))
+            targetOriginal_ = true;
+        for (int i = 0; i < (int)t.size(); ++i) {
+            std::string opt = t[i].label + "  -  " + variants::friendlyName(t[i].label);
+            if (ImGui::Selectable(opt.c_str(), !targetOriginal_ && i == targetIdx_)) {
                 targetIdx_ = i;
                 targetOriginal_ = false;
                 saveConfig();   // remember this as the Basic tab's "AMG" preset
             }
+        }
         ImGui::EndCombo();
     }
 }
@@ -975,15 +1001,16 @@ void App::drawBasicTargetCombo() {
     const auto& t = variants::table();
     std::string amgLabel = (targetIdx_ >= 0 && targetIdx_ < (int)t.size())
                                ? t[targetIdx_].label : std::string("none set");
-    std::string preview = targetOriginal_ ? std::string("ORIGINAL") : ("AMG  -  " + amgLabel);
-    ImGui::SetNextItemWidth(260);
+    std::string amgNice = variants::friendlyName(amgLabel);
+    std::string preview = targetOriginal_ ? std::string("ORIGINAL  -  stock (all FF)") : amgNice;
+    ImGui::SetNextItemWidth(300);
     if (ImGui::BeginCombo("target", preview.c_str())) {
-        if (original_ && ImGui::Selectable("ORIGINAL", targetOriginal_)) targetOriginal_ = true;
-        std::string amgOpt = "AMG  -  " + amgLabel;
-        if (ImGui::Selectable(amgOpt.c_str(), !targetOriginal_)) targetOriginal_ = false;
+        if (original_ && ImGui::Selectable("ORIGINAL  -  stock (all FF)", targetOriginal_))
+            targetOriginal_ = true;
+        if (ImGui::Selectable(amgNice.c_str(), !targetOriginal_)) targetOriginal_ = false;
         ImGui::EndCombo();
     }
-    ImGui::TextColored(theme::kMuted, "Which AMG preset is set in the Advanced tab.");
+    ImGui::TextColored(theme::kMuted, "Pick which AMG preset this is in the Advanced tab.");
 }
 
 void App::requestWriteConfirm() {
@@ -1046,12 +1073,34 @@ void App::drawBasicPanel() {
     }
 
     ImGui::Dummy(ImVec2(0, 8));
-    ImGui::TextUnformatted("What to write:");
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 6));
+    ImGui::TextColored(theme::kMuted, "WHAT TO WRITE");
+    ImGui::Dummy(ImVec2(0, 6));
+
+    // Branded headline for the selected target (display only).
+    const auto& bt = variants::table();
+    std::string amgLabelBasic = (targetIdx_ >= 0 && targetIdx_ < (int)bt.size())
+                                    ? bt[targetIdx_].label : std::string("none set");
+    if (targetOriginal_) {
+        ImGui::SetWindowFontScale(1.5f);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
+        ImGui::TextUnformatted("STOCK");
+        ImGui::PopStyleColor();
+        ImGui::SetWindowFontScale(1.0f);
+        ImGui::TextColored(theme::kMuted, "original coding, all FF");
+    } else {
+        amgWordmark(variants::friendlyName(amgLabelBasic));
+        ImGui::TextColored(theme::kMuted, "preset  %s", amgLabelBasic.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, 8));
+
     drawBasicTargetCombo();
     {
         auto tb = targetBytes();
         std::string hx = hexu::toHex(std::vector<uint8_t>(tb.begin(), tb.end()));
-        ImGui::TextColored(theme::kMuted, "bytes: %s", hx.c_str());
+        ImGui::TextColored(theme::kMuted, "bytes  "); ImGui::SameLine(0, 0);
+        ImGui::TextColored(theme::kRx, "%s", hx.c_str());
     }
     if (idle && coding_.read) {
         std::string cur = hexu::toHex(std::vector<uint8_t>(coding_.current.begin(),
@@ -1072,11 +1121,16 @@ void App::drawBasicPanel() {
         ps.rehearsed = ps.armed = ps.checklist = true;
     bool checkReady = idle && writegate::blocker(ps) == nullptr && (!useAutoKey_ || autoKeyCovered_);
     ImGui::BeginDisabled(!checkReady);
-    if (ImGui::Button("1.  Check", ImVec2(150, 44))) {
+    ImGui::PushStyleColor(ImGuiCol_Button,        theme::kAccentDim);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kAccent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::kAccent);
+    ImGui::PushStyleColor(ImGuiCol_Text,          theme::rgb(0x14, 0x12, 0x0A));
+    if (ImGui::Button("1.  Check", ImVec2(160, 46))) {
         vehicleConfirmed_ = true;              // attestation folded into Check
         vehicleConfirmedAt_ = nowMs();
         startPreflight();
     }
+    ImGui::PopStyleColor(4);
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextColored(theme::kMuted, "backs up 0x1D0, probes,\nthen rehearses the write");
@@ -1090,18 +1144,21 @@ void App::drawBasicPanel() {
     bool canRestore = idle && writegate::blocker(rs) == nullptr;
     bool canWrite = targetOriginal_ ? canRestore : (idle && writegate::blocker(ws) == nullptr);
     ImGui::BeginDisabled(!canWrite);
-    ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
-    if (ImGui::Button(targetOriginal_ ? "2.  Write ORIGINAL" : "2.  Write", ImVec2(150, 44))) {
+    float wbtnW = targetOriginal_ ? 230.0f : 160.0f;
+    ImGui::PushStyleColor(ImGuiCol_Button,        theme::kError);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::rgb(0xD8, 0x55, 0x49));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::rgb(0xC2, 0x46, 0x3B));
+    if (ImGui::Button(targetOriginal_ ? "2.  Write ORIGINAL" : "2.  Write", ImVec2(wbtnW, 46))) {
         writeArmed_ = true; writeArmedAt_ = nowMs();
         requestWriteConfirm();
     }
-    ImGui::PopStyleColor();
+    ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (idle && !canWrite && !targetOriginal_)
         ImGui::TextColored(theme::kMuted, "run Check first,\nthen Write unlocks");
     else
-        ImGui::TextColored(theme::kMuted, "sends the write after you\ntype WRITE to confirm");
+        ImGui::TextColored(theme::kMuted, "sends the write after one\nconfirm click");
 
     if (haveWriteResult_ && !busy()) {
         ImGui::Dummy(ImVec2(0, 8));
@@ -1325,23 +1382,23 @@ void App::drawWriteConfirmModal() {
                                           "will be saved to a file first.");
     ImGui::TextColored(theme::kMuted, "After a verified write the cluster restarts by itself: "
                                       "gauges may drop out for a moment.");
-    ImGui::Dummy(ImVec2(0, 4));
-    ImGui::Text("Type %s to confirm:", word);
-    ImGui::SetNextItemWidth(120);
-    ImGui::InputText("##wc", writeConfirm_, sizeof(writeConfirm_));
-
-    bool typed = std::string(writeConfirm_) == word;
-    ImGui::BeginDisabled(!typed);
-    ImGui::PushStyleColor(ImGuiCol_Button, theme::kError);
-    if (ImGui::Button("Write now", ImVec2(130, 0))) {
+    ImGui::Dummy(ImVec2(0, 6));
+    // Confirmation is this single, deliberate click on the red button (it used to
+    // require typing the word out). Every write precondition was already checked
+    // before this modal opened, and startWriteCoding() re-checks the gate on the
+    // worker; only the typed-confirm step changed here.
+    std::string confirmLabel = std::string("Confirm  -  ") + word;
+    ImGui::PushStyleColor(ImGuiCol_Button,        theme::kError);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::rgb(0xD8, 0x55, 0x49));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::rgb(0xC2, 0x46, 0x3B));
+    if (ImGui::Button(confirmLabel.c_str(), ImVec2(230, 42))) {
         writeConfirm_[0] = 0;
         ImGui::CloseCurrentPopup();
         startWriteCoding();
     }
-    ImGui::PopStyleColor();
-    ImGui::EndDisabled();
+    ImGui::PopStyleColor(3);
     ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(110, 0))) { writeConfirm_[0] = 0; ImGui::CloseCurrentPopup(); }
+    if (ImGui::Button("Cancel", ImVec2(120, 42))) { writeConfirm_[0] = 0; ImGui::CloseCurrentPopup(); }
     ImGui::EndPopup();
 }
 
@@ -1459,13 +1516,16 @@ void App::draw() {
     float leftW = ImGui::GetContentRegionAvail().x * 0.46f;
     if (leftW < 380) leftW = 380;
 
-    ImGui::BeginChild("left", ImVec2(leftW, 0), false);
+    ImGui::BeginChild("left", ImVec2(leftW, 0), true);
     if (ImGui::BeginTabBar("tabs")) {
-        if (ImGui::BeginTabItem("Basic")) {
+        ImGuiTabItemFlags bf = selectTab_ == 0 ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags af = selectTab_ == 1 ? ImGuiTabItemFlags_SetSelected : 0;
+        selectTab_ = -1; // one-shot
+        if (ImGui::BeginTabItem("Basic", nullptr, bf)) {
             drawBasicPanel();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Advanced")) {
+        if (ImGui::BeginTabItem("Advanced", nullptr, af)) {
             drawConnectionPanel();
             drawCbfPanel();
             drawActionsPanel();
@@ -1482,7 +1542,7 @@ void App::draw() {
     ImGui::EndChild();
 
     ImGui::SameLine();
-    ImGui::BeginChild("right", ImVec2(0, 0), false);
+    ImGui::BeginChild("right", ImVec2(0, 0), true);
     drawLogPanel();
     ImGui::EndChild();
 
