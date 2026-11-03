@@ -54,6 +54,10 @@ public:
     void     allowExactValueOnce(const std::array<uint8_t, 9>& value) {
         if (t_) t_->allowExactValueOnce(value);
     }
+    // See ITransport::allowLampValueOnce (the 10-byte 0x0260 lamp window).
+    void     allowLampValueOnce(const std::array<uint8_t, 10>& value) {
+        if (t_) t_->allowLampValueOnce(value);
+    }
     // ECUReset, hard (11 01). The transport refuses it unless a write has gone
     // out since writing was enabled. Never retried. A cluster may restart without
     // answering, so "no response" here doesn't mean it didn't happen.

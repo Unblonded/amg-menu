@@ -215,6 +215,10 @@ void App::resetConnectionState() {
     backupCoversCoding_ = false;
     fullBackup_         = false;
     coding_             = {};
+    preheatRead_        = false;
+    lampProbed_         = false;
+    lampRehearsed_      = false;
+    haveLampResult_     = false;
     haveWriteResult_    = false;
 }
 
@@ -421,6 +425,221 @@ void App::startBackupCoding() {
         Log::instance().info("Saved 0x1D0 (9 bytes): " + path);
         rememberOriginal(io, swTag);
     }, "Backup coding (0x1D0, 9 bytes)");
+}
+
+void App::startReadPreheat() {
+    if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
+    runOnWorker([this]() {
+        Relock relock{uds_};
+        Ic204Backup io(uds_);
+        if (!openForReads(io)) return;
+        auto bytes = io.readBytes(Ic204Backup::kPreheatOff, Ic204Backup::kPreheatLen);
+        if ((int)bytes.size() < Ic204Backup::kPreheatLen) {
+            Log::instance().error("Could not read 0x0260 (diesel preheat).");
+            return;
+        }
+        for (int i = 0; i < Ic204Backup::kPreheatLen; ++i) preheat_[i] = bytes[i];
+        preheatRead_ = true;
+        Log::instance().good("0x0260 (diesel preheat window, 16 bytes): " + hexu::toHex(bytes));
+        char b[80];
+        std::snprintf(b, sizeof(b), "  byte 0x0269 (lamp selector) = 0x%02X", bytes[9]);
+        Log::instance().info(b);
+    }, "Read 0x0260 (diesel preheat)");
+}
+
+// The selectable lamp-fix values (byte 0x0269). 0x12 is the 3-pot ESP/brightness
+// fix with the best evidence for restoring the traction/ESP telltale; 0x60/0x82
+// are the app's preheat/CNG options; 0x20 writes the stock value back.
+namespace {
+struct LampChoice { uint8_t value; const char* label; };
+const LampChoice kLampChoices[] = {
+    {0x12, "0x12  -  3-pot ESP / brightness fix"},
+    {0x60, "0x60  -  preheat-lamp fix"},
+    {0x82, "0x82  -  CNG-lamp fix"},
+    {0x20, "0x20  -  stock (no fix)"},
+};
+} // namespace
+
+uint8_t App::lampChoiceValue() const {
+    int n = (int)(sizeof(kLampChoices) / sizeof(kLampChoices[0]));
+    return (lampSelIdx_ >= 0 && lampSelIdx_ < n) ? kLampChoices[lampSelIdx_].value : 0x20;
+}
+
+const char* App::lampBlocker() const {
+    ITransport* t = active_.load();
+    if (!(connected_.load() && !linkLost_.load() && t && t->isConnected())) return "Not connected.";
+    if (!vehicleConfirmed_)         return "Confirm the vehicle checklist first.";
+    if (!(t && t->targetsCluster())) return "Writing needs the cluster's CAN ids (60A/481).";
+    if (!(t && t->supportsWrite()))  return "Writing needs an OpenPort 2.0: an ELM327 can't be "
+                                            "trusted to send it intact.";
+    if (identifiedSw_.empty())      return "Identify the SW on this connection first.";
+    if (!lampProbed_)               return "Probe the lamp window (0x0260) first.";
+    if (!writegate::voltsOk(batteryV_.load(), writeMinVolts_))
+                                    return "Battery is outside the limits (connect a charger; "
+                                           "ignition on).";
+    if (!(lampRehearsed_ && lampRehearsedCurrent_ == lampBefore_ &&
+          lampRehearsedSel_ == lampChoiceValue()))
+                                    return "Rehearse this exact lamp fix first.";
+    return nullptr;
+}
+
+void App::startProbeLamp() {
+    if (!connected_.load()) { Log::instance().error("Not connected."); return; }
+    if (!requireChecklist()) return;
+    uint8_t want = lampChoiceValue();
+    runOnWorker([this, want]() {
+        Relock relock{uds_};
+        Ic204Backup io(uds_);
+        if (!openForReads(io)) return;
+        Ic204Lamp lamp(uds_, io);
+        auto cur = lamp.readStable(4, 50);
+        if (!cur) { Log::instance().error("Could not read the 0x0260 lamp window reliably."); return; }
+        lampBefore_  = *cur;
+        lampProbed_  = true;
+        lampRehearsed_ = false;   // a fresh read invalidates any earlier rehearsal
+        Log::instance().good("Lamp 0x0260: " +
+                             hexu::toHex(std::vector<uint8_t>(cur->begin(), cur->end())));
+        char b[96];
+        std::snprintf(b, sizeof(b), "  0x0269 now 0x%02X -> would write 0x%02X (%s change)",
+                      (*cur)[9], want, (*cur)[9] == want ? "no" : "1-byte");
+        Log::instance().info(b);
+    }, "Probe lamp (0x0260)");
+}
+
+void App::startRehearseLamp() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    if (!lampProbed_) { Log::instance().error("Probe the lamp window first."); return; }
+    // Everything a write needs except the rehearsal itself.
+    const char* why = lampBlocker();
+    if (why && std::string(why) != "Rehearse this exact lamp fix first.") {
+        Log::instance().error(why); return;
+    }
+    if (useAutoKey_ && !autoKeyCovered_) {
+        Log::instance().error("No embedded key for SW " +
+                              (identifiedSw_.empty() ? std::string("(none)") : identifiedSw_) +
+                              "; switch to manual key entry.");
+        return;
+    }
+    Ic204Lamp::Request req;
+    req.selector        = lampChoiceValue();
+    req.expectedCurrent = lampBefore_;
+    req.dir             = backupDir_;
+    req.swTag           = identifiedSw_;
+    req.dryRun          = true;
+    uint8_t sel         = req.selector;
+    auto    expected    = lampBefore_;
+    float   minVolts    = writeMinVolts_;
+    lampRehearsed_      = false;
+    runOnWorker([this, req, sel, expected, minVolts]() mutable {
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Rehearsal stopped: no active transport."); return; }
+        Relock relock{uds_};
+        uds_.enterExtendedSession();
+        if (std::string sw = readSwId(); sw != req.swTag) {
+            Log::instance().error("Rehearsal stopped: the cluster now reports SW '" + sw +
+                                  "', not " + req.swTag + ".");
+            return;
+        }
+        req.interlock = [t, minVolts]() -> std::string {
+            auto v = t->batteryVoltage();
+            if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
+            return "battery outside the limits in the write panel, or no reading.";
+        };
+        Ic204Backup io(uds_);
+        Ic204Lamp lamp(uds_, io);
+        try { fs::create_directories(req.dir); } catch (...) {}
+        lastLampWrite_ = lamp.writeLamp(req);     // dry run: nothing goes out at the wire
+        haveLampResult_ = true;
+        if (lastLampWrite_.status == Ic204Lamp::Result::Status::Rehearsed) {
+            lampRehearsedCurrent_ = expected;
+            lampRehearsedSel_     = sel;
+            lampRehearsed_        = true;
+        }
+    }, "Rehearse lamp fix (sends no write)");
+}
+
+void App::requestLampConfirm() {
+    lampWriteSel_      = lampChoiceValue();
+    lampWriteExpected_ = lampBefore_;
+    wantLampConfirm_   = true;   // draw() opens the modal at the shared scope
+}
+
+void App::startWriteLamp() {
+    if (busy()) { Log::instance().warn("Busy - finish the current action first."); return; }
+    if (const char* why = lampBlocker()) { Log::instance().error(why); return; }
+    if (useAutoKey_ && !autoKeyCovered_) {
+        Log::instance().error("No embedded key for SW " +
+                              (identifiedSw_.empty() ? std::string("(none)") : identifiedSw_) +
+                              "; switch to manual key entry.");
+        return;
+    }
+    Ic204Lamp::Request req;
+    req.selector        = lampWriteSel_;
+    req.expectedCurrent = lampWriteExpected_;
+    req.dir             = backupDir_;
+    req.swTag           = identifiedSw_;
+    Log::instance().info("Lamp write 0x0269 <- " +
+                         hexu::toHex(std::vector<uint8_t>(1, lampWriteSel_)));
+    lampRehearsed_ = false;      // one rehearsal, one write
+    writing_.store(true);
+    bool autoKey   = useAutoKey_;
+    float minVolts = writeMinVolts_;
+    runOnWorker([this, req, autoKey, minVolts]() mutable {
+        struct Done { std::atomic<bool>& f; ~Done() { f.store(false); } } done{writing_};
+        ITransport* t = active_.load();
+        if (!t) { Log::instance().error("Lamp write aborted: no active transport."); return; }
+
+        auto voltsFault = [t, minVolts]() -> std::string {
+            auto v = t->batteryVoltage();
+            for (int i = 0; !v && i < 2; ++i) v = t->batteryVoltage();
+            if (v && writegate::voltsOk(static_cast<float>(*v), minVolts)) return {};
+            char b[80];
+            if (v) std::snprintf(b, sizeof(b), "battery at %.2f V (needs %.1f-%.1f V).", *v,
+                                 minVolts, writegate::kMaxVolts);
+            else   std::snprintf(b, sizeof(b), "the adapter gave no battery reading.");
+            return b;
+        };
+        if (std::string fault = voltsFault(); !fault.empty()) {
+            Log::instance().error("Lamp write aborted: " + fault);
+            return;
+        }
+
+        if (autoKey) {
+            unlockProvider_ = std::make_unique<UnlockEcuProvider>();
+            uds_.setSeedKeyProvider(unlockProvider_.get());
+        } else {
+            uds_.setSeedKeyProvider(provider_.get());
+        }
+        struct Restore { UdsClient& u; CallbackSeedKeyProvider* p; ~Restore(){ u.setSeedKeyProvider(p); } }
+            restore{uds_, provider_.get()};
+
+        Ic204Backup io(uds_);
+        Relock relock{uds_};
+        uds_.enterExtendedSession();
+        if (std::string sw = readSwId(); sw != req.swTag) {
+            Log::instance().error("Lamp write aborted: the cluster now reports SW '" + sw +
+                                  "', not " + req.swTag + ".");
+            return;
+        }
+        if (!unlockBoth()) { Log::instance().error("Lamp write aborted: cluster not unlocked."); return; }
+
+        req.interlock = [this, voltsFault]() -> std::string {
+            if (cancel_.load()) return "cancelled.";
+            return voltsFault();
+        };
+        t->setWritesEnabled(true);
+        struct Disarm { ITransport* t; ~Disarm(){ if (t) t->setWritesEnabled(false); } } disarm{t};
+
+        Ic204Lamp lamp(uds_, io);
+        try { fs::create_directories(req.dir); } catch (...) {}
+        lastLampWrite_ = lamp.writeLamp(req);
+        haveLampResult_ = true;
+
+        // Refresh the on-screen lamp view.
+        auto cur = lamp.readStable(4, req.settleMs);
+        if (cur) { lampBefore_ = *cur; lampProbed_ = true; }
+    }, "Write lamp fix (0x0269)");
 }
 
 void App::startProbe() {
@@ -1004,7 +1223,28 @@ void App::drawActionsPanel() {
     if (ImGui::Button("Full EEPROM backup", ImVec2(0, 34))) startBackup();
     ImGui::SameLine();
     if (ImGui::Button("Probe coding 0x1D0", ImVec2(0, 34))) startProbe();
+    if (ImGui::Button("Read 0x0260 (diesel preheat)", ImVec2(0, 34))) startReadPreheat();
     ImGui::EndDisabled();
+    if (preheatRead_ && !busy()) {
+        ImGui::TextColored(theme::kMuted, "0x0260 window:");
+        ImGui::SameLine();
+        ImGui::TextColored(theme::kRx, "%s",
+            hexu::toHex(std::vector<uint8_t>(preheat_.begin(), preheat_.end())).c_str());
+        // Byte 0x0269 (index 9) is the lamp selector the app patches. Display only.
+        uint8_t sel = preheat_[9];
+        const char* meaning =
+            sel == 0x20 ? "stock / unpatched" :
+            sel == 0x60 ? "preheat-lamp fix" :
+            sel == 0x82 ? "CNG-lamp fix" :
+            sel == 0x12 ? "community ESP/brightness fix" :
+            sel == 0x63 ? "3-pot diesel variant" :
+            sel == 0x80 ? "variant (clock stops)" : "unknown value";
+        ImGui::TextColored(theme::kMuted, "byte 0x0269 (lamp selector):");
+        ImGui::SameLine();
+        ImGui::TextColored(theme::kAccent, "0x%02X", sel);
+        ImGui::SameLine();
+        ImGui::TextColored(theme::kMuted, "- %s", meaning);
+    }
 
     ImGui::BeginDisabled(busy());
     ImGui::SetNextItemWidth(250);
@@ -1462,6 +1702,94 @@ void App::drawWriteConfirmModal() {
     ImGui::EndPopup();
 }
 
+void App::drawLampPanel() {
+    sectionTitle("Lamp fix  0x0269  (DANGER)");
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kMuted);
+    ImGui::TextWrapped("For when the AMG menu is enabled and the glow/preheat symbol takes the "
+                       "ESP/traction telltale's place. Writes ONLY byte 0x0269 of the 10-byte "
+                       "0x0260 window; bytes 0-8 are preserved. Same backup/verify/rollback as "
+                       "the 0x1D0 write.");
+    ImGui::PopStyleColor();
+
+    int n = (int)(sizeof(kLampChoices) / sizeof(kLampChoices[0]));
+    int idx = (lampSelIdx_ >= 0 && lampSelIdx_ < n) ? lampSelIdx_ : 0;
+    ImGui::SetNextItemWidth(320);
+    if (ImGui::BeginCombo("value", kLampChoices[idx].label)) {
+        for (int i = 0; i < n; ++i)
+            if (ImGui::Selectable(kLampChoices[i].label, i == lampSelIdx_)) {
+                lampSelIdx_ = i;
+                lampRehearsed_ = false;    // a new target needs its own rehearsal
+            }
+        ImGui::EndCombo();
+    }
+    ImGui::TextColored(theme::kMuted, "No W218-verified value exists; 0x12 best-restores the ESP "
+                                      "telltale on a 3-pot. Try it, watch the dash, revert if wrong.");
+
+    if (lampProbed_) {
+        ImGui::TextColored(theme::kMuted, "current:"); ImGui::SameLine();
+        ImGui::TextColored(theme::kRx, "%s",
+            hexu::toHex(std::vector<uint8_t>(lampBefore_.begin(), lampBefore_.end())).c_str());
+        ImGui::TextColored(theme::kMuted, "0x0269 now 0x%02X  ->  write 0x%02X",
+                           lampBefore_[9], lampChoiceValue());
+    }
+
+    bool idle = !busy();
+    ImGui::BeginDisabled(!idle || !connected_.load() || !vehicleConfirmed_);
+    if (ImGui::Button("Probe lamp", ImVec2(0, 34))) startProbeLamp();
+    ImGui::SameLine();
+    if (ImGui::Button("Check (rehearse)", ImVec2(0, 34))) startRehearseLamp();
+    ImGui::EndDisabled();
+
+    const char* why = lampBlocker();
+    ImGui::BeginDisabled(!(idle && why == nullptr));
+    ImGui::PushStyleColor(ImGuiCol_Button,        theme::kError);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::rgb(0xD8, 0x55, 0x49));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::rgb(0xC2, 0x46, 0x3B));
+    if (ImGui::Button("Write lamp fix", ImVec2(0, 40))) requestLampConfirm();
+    ImGui::PopStyleColor(3);
+    ImGui::EndDisabled();
+    if (idle && why) ImGui::TextColored(theme::kMuted, "%s", why);
+
+    if (haveLampResult_ && !busy()) {
+        ImGui::Dummy(ImVec2(0, 2));
+        ImGui::TextWrapped("%s", lastLampWrite_.message.c_str());
+        if (!lastLampWrite_.oldBytesPath.empty())
+            ImGui::TextColored(theme::kMuted, "old bytes: %s", lastLampWrite_.oldBytesPath.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, 6));
+}
+
+void App::drawLampConfirmModal() {
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Confirm lamp write", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    std::array<uint8_t, 10> tgt = lampWriteExpected_;
+    tgt[9] = lampWriteSel_;
+    ImGui::TextUnformatted("This changes the instrument-cluster lamp layout (byte 0x0269).");
+    ImGui::Text("0x0260 now : %s",
+                hexu::toHex(std::vector<uint8_t>(lampWriteExpected_.begin(),
+                                                 lampWriteExpected_.end())).c_str());
+    ImGui::Text("will write : %s",
+                hexu::toHex(std::vector<uint8_t>(tgt.begin(), tgt.end())).c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kWarn);
+    ImGui::TextWrapped("No W218-verified value. Afterwards check ESP / ESP-off, clock, brightness "
+                       "knob, sidelight and rear-fog telltales. A bad read-back auto-rolls-back.");
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(0, 6));
+    ImGui::PushStyleColor(ImGuiCol_Button,        theme::kError);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::rgb(0xD8, 0x55, 0x49));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  theme::rgb(0xC2, 0x46, 0x3B));
+    if (ImGui::Button("Confirm  -  WRITE LAMP", ImVec2(230, 42))) {
+        ImGui::CloseCurrentPopup();
+        startWriteLamp();
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120, 42))) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void App::drawLogPanel() {
     sectionTitle("Log");
     if (ImGui::Button("Clear log")) Log::instance().clear();
@@ -1605,6 +1933,7 @@ void App::draw() {
             drawActionsPanel();
             drawCodingPanel();
             drawWritePanel();
+            drawLampPanel();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -1613,6 +1942,8 @@ void App::draw() {
     // either tab triggers the same modal; the buttons only set wantWriteConfirm_.
     if (wantWriteConfirm_) { wantWriteConfirm_ = false; ImGui::OpenPopup("Confirm coding write"); }
     drawWriteConfirmModal();
+    if (wantLampConfirm_) { wantLampConfirm_ = false; ImGui::OpenPopup("Confirm lamp write"); }
+    drawLampConfirmModal();
     ImGui::PopTextWrapPos();
     ImGui::EndChild();
 

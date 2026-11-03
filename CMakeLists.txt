@@ -77,6 +77,7 @@ add_executable(amg-menu MACOSX_BUNDLE
     src/uds/Ic204SaltTable.cpp
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Coding.cpp
+    src/flow/Ic204Lamp.cpp
     cmake/amg-menu.icns
 )
 # Copy the app icon into the bundle's Resources folder (Info.plist points at it
@@ -119,6 +120,7 @@ add_executable(safety-tests
     src/uds/UnlockEcuProvider.cpp
     src/flow/Ic204Backup.cpp
     src/flow/Ic204Coding.cpp
+    src/flow/Ic204Lamp.cpp
 )
 target_include_directories(safety-tests PRIVATE src)
 if(APPLE)

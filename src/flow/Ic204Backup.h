@@ -14,6 +14,9 @@ public:
     static constexpr int      kEepromSize = 16384;      // 16 KB
     static constexpr uint32_t kSigOffset  = 0x01C0;     // signature window
     static constexpr uint32_t kCodingOff  = 0x01D0;     // AMG coding window
+    static constexpr uint32_t kPreheatOff = 0x0260;     // "diesel preheat" region (read-only study)
+    static constexpr int      kPreheatLen = 16;         // bytes to sample at 0x0260
+    static constexpr int      kLampLen    = 10;         // the lamp window the app writes (0x0269 = byte 9)
     static constexpr int      kChunk      = 16;         // granularity of the protection map
 
     // Result of a full read. Some IC204 ranges are refused without SecurityAccess

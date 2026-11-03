@@ -4,6 +4,7 @@
 #include "flow/ClusterVariants.h"
 #include "flow/Ic204Backup.h"
 #include "flow/Ic204Coding.h"
+#include "flow/Ic204Lamp.h"
 #include "flow/OriginalBytes.h"
 #include "flow/WriteGate.h"
 #include "transport/Elm327.h"
@@ -48,10 +49,18 @@ static const Bytes9 k3Pot    = {0x40,0xE3,0x0A,0x64,0x78,0x40,0xA0,0xE0,0x00};
 static const Bytes9 kGarbage = {0xDE,0xAD,0xBE,0xEF,0x00,0x11,0x22,0x33,0x44};
 static const Bytes9 kFactory = {0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xF0,0x01};  // not in the table
 
+using Bytes10 = std::array<uint8_t, 10>;
+
 static std::vector<uint8_t> pdu(const char* hex) { return hexu::fromHex(hex); }
 static std::vector<uint8_t> writePdu(const Bytes9& v, uint32_t addr = ITransport::kCodingWriteAddr) {
     std::vector<uint8_t> p = {0x3D, 0x14, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16),
                               (uint8_t)(addr >> 8), (uint8_t)addr, 9};
+    p.insert(p.end(), v.begin(), v.end());
+    return p;
+}
+static std::vector<uint8_t> writeLampPdu(const Bytes10& v, uint32_t addr = ITransport::kLampWriteAddr) {
+    std::vector<uint8_t> p = {0x3D, 0x14, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16),
+                              (uint8_t)(addr >> 8), (uint8_t)addr, 10};
     p.insert(p.end(), v.begin(), v.end());
     return p;
 }
@@ -139,26 +148,31 @@ private:
     std::vector<uint8_t> applyWrite(const std::vector<uint8_t>& p) {
         ++writes;
         nearFailsLeft = nearFailsAfterWrite;
-        Bytes9 v{};
-        std::copy(p.begin() + 7, p.end(), v.begin());
+        // Apply the payload at the PDU's own offset, so both the 9-byte coding
+        // window (0x1D0) and the 10-byte lamp window (0x0260) land correctly.
+        uint32_t off = (((uint32_t)p[4] << 8) | p[5]);
+        std::vector<uint8_t> data(p.begin() + 7, p.end());
+        auto applyAt = [&] { std::copy(data.begin(), data.end(), mem.begin() + off); };
+        Bytes9 v{};  // the torn-write corruption modes are coding-window (0x1D0) specific
+        std::copy(data.begin(), data.begin() + std::min<size_t>(9, data.size()), v.begin());
         switch (write) {
             case Write::Rejected:       return {0x7F, 0x3D, 0x31};
             case Write::LostNotApplied: return {};
             case Write::AckNotApplied:  break;
-            case Write::LostApplied:    set(v); return {};
-            case Write::BusDies:        set(v); dead_ = true; return {};
+            case Write::LostApplied:    applyAt(); return {};
+            case Write::BusDies:        applyAt(); dead_ = true; return {};
             case Write::LateApplied:    late_ = v; lateLeft_ = lateReads; return {};
             case Write::TornThenDead:
                 if (writes == 1) { set(kGarbage); return {0x7D}; }
-                set(v);
+                applyAt();
                 dead_ = true;
                 return {};
             case Write::TornOnce:
                 if (writes == 1) { set(kGarbage); return {0x7D}; }
-                set(v);
+                applyAt();
                 break;
             case Write::TornAlways:     set(kGarbage); break;
-            case Write::Normal:         set(v); break;
+            case Write::Normal:         applyAt(); break;
         }
         if (clobberNeighbour) mem[0x1DA] = 0x12;
         return {0x7D};
@@ -189,6 +203,42 @@ struct Rig {
     std::string journal() const {
         std::ifstream f(dir + "/ic204_write_journal.log");
         return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    int wireWrites() const {
+        int n = 0;
+        for (const auto& p : fake.wire) if (p[0] == 0x3D) ++n;
+        return n;
+    }
+};
+
+// Drives the lamp flow against the fake cluster. The 10-byte window lives at
+// 0x0260; byte 9 (0x0269) is the selector. The flow itself arms the wire gate.
+struct LampRig {
+    FakeCluster              fake;
+    UdsClient                uds;
+    Ic204Backup              io{uds};
+    Ic204Lamp                lamp{uds, io};
+    std::string              dir = freshDir();
+    Bytes10                  start;
+    explicit LampRig(const Bytes10& s) : start(s) {
+        std::copy(s.begin(), s.end(), fake.mem.begin() + 0x260);
+        uds.setTransport(&fake);
+        fake.setWritesEnabled(true);
+    }
+    Bytes10 lampMem() const {
+        Bytes10 b{};
+        std::copy(fake.mem.begin() + 0x260, fake.mem.begin() + 0x26A, b.begin());
+        return b;
+    }
+    Ic204Lamp::Result write(uint8_t sel, const Bytes10* expected = nullptr) {
+        Ic204Lamp::Request r;
+        r.selector        = sel;
+        r.expectedCurrent = expected ? *expected : start;
+        r.dir             = dir;
+        r.swTag           = "2049022903";
+        r.settleMs        = 0;
+        r.restartWaitMs   = 0;
+        return lamp.writeLamp(r);
     }
     int wireWrites() const {
         int n = 0;
@@ -259,6 +309,123 @@ static void testWireGate() {
     CHECK(!noWrites.gate(writePdu(k3Pot)));            // adapter can't be trusted with it
     budget.setWritesEnabled(false);
     CHECK(!budget.gate(writePdu(k3Pot)));
+}
+
+// ---------------------------------------------------------------- lamp gate
+
+// A plausible 10-byte lamp window; byte 9 is the selector (stock 0x20 here).
+static const Bytes10 kLampStock = {0xFF,0xFF,0xFF,0xFF,0xFF,0x28,0xFF,0xFF,0x30,0x20};
+
+static void testLampGate() {
+    Bytes10 fix = kLampStock; fix[9] = 0x60;   // preheat-lamp fix
+
+    // only the four vetted selectors are accepted by the flow's allowlist
+    for (uint8_t b : {0x12, 0x20, 0x60, 0x82}) CHECK(ITransport::isAllowedLampSelector(b));
+    for (uint8_t b : {0x00, 0x10, 0x62, 0x63, 0x80, 0x81, 0xFF}) CHECK(!ITransport::isAllowedLampSelector(b));
+
+    // the lamp write shape: exactly 0x0260, length 10
+    CHECK(ITransport::isLampWriteShape(writeLampPdu(fix)));
+    CHECK(!ITransport::isLampWriteShape(writeLampPdu(fix, 0x10000261)));  // wrong address
+    CHECK(!ITransport::isLampWriteShape(writeLampPdu(fix, 0x00000260)));  // missing base
+    { auto p = writeLampPdu(fix); p.pop_back(); CHECK(!ITransport::isLampWriteShape(p)); }   // 9 bytes
+    { auto p = writeLampPdu(fix); p.push_back(0xFF); CHECK(!ITransport::isLampWriteShape(p)); } // 11 bytes
+    { auto p = writeLampPdu(fix); p[6] = 9; CHECK(!ITransport::isLampWriteShape(p)); }        // len byte lies
+    CHECK(!ITransport::isLampWriteShape(writePdu(k3Pot)));  // the coding write is a different shape
+
+    // a lamp write only ever passes as an exactly-armed value, once, writes on
+    { FakeCluster t; t.setWritesEnabled(true);
+      CHECK(!t.gate(writeLampPdu(fix)));            // not armed
+      t.allowLampValueOnce(fix);
+      CHECK(t.gate(writeLampPdu(fix)));             // armed, exact
+      CHECK(!t.gate(writeLampPdu(fix))); }          // the arm is one-shot
+
+    // a different value than the one armed is refused, and spends the arm
+    { FakeCluster t; t.setWritesEnabled(true);
+      t.allowLampValueOnce(fix);
+      CHECK(!t.gate(writeLampPdu(kLampStock)));
+      CHECK(!t.gate(writeLampPdu(fix))); }
+
+    // writes off: even an armed value is refused
+    { FakeCluster t; t.allowLampValueOnce(fix); CHECK(!t.gate(writeLampPdu(fix))); }
+
+    // never to any other address, even armed
+    { FakeCluster t; t.setWritesEnabled(true);
+      t.allowLampValueOnce(fix);
+      CHECK(!t.gate(writeLampPdu(fix, 0x10000261))); }
+
+    // must be the cluster, and an adapter that can't do a proper write isn't trusted
+    { FakeCluster t; t.cluster = false; t.setWritesEnabled(true);
+      t.allowLampValueOnce(fix); CHECK(!t.gate(writeLampPdu(fix))); }
+    { struct NoW : FakeCluster { bool supportsWrite() const override { return false; } } t;
+      t.setWritesEnabled(true); t.allowLampValueOnce(fix); CHECK(!t.gate(writeLampPdu(fix))); }
+
+    // turning writing off clears the arm
+    { FakeCluster t; t.setWritesEnabled(true); t.allowLampValueOnce(fix);
+      t.setWritesEnabled(false); t.setWritesEnabled(true);
+      CHECK(!t.gate(writeLampPdu(fix))); }
+
+    // coding and lamp arms are independent: neither opens the other's window
+    { FakeCluster t; t.setWritesEnabled(true);
+      t.allowExactValueOnce(kFactory);            // a coding arm
+      CHECK(!t.gate(writeLampPdu(fix))); }        // doesn't allow a lamp write
+    { FakeCluster t; t.setWritesEnabled(true);
+      t.allowLampValueOnce(fix);                  // a lamp arm
+      CHECK(!t.gate(writePdu(kFactory))); }       // doesn't allow an unrecognized coding write
+
+    // lamp writes share the same small budget
+    { FakeCluster t; t.setWritesEnabled(true);
+      for (int i = 0; i < ITransport::kWriteBudget; ++i) {
+          t.allowLampValueOnce(fix); CHECK(t.gate(writeLampPdu(fix)));
+      }
+      t.allowLampValueOnce(fix); CHECK(!t.gate(writeLampPdu(fix))); }   // spent
+}
+
+// ---------------------------------------------------------------- lamp flow
+
+static void testLampFlow() {
+    using LS = Ic204Lamp::Result::Status;
+
+    // happy path: only byte 9 changes, the rest is preserved, a restart is sent
+    { LampRig r(kLampStock);
+      auto res = r.write(0x60);
+      CHECK(res.status == LS::Ok);
+      Bytes10 want = kLampStock; want[9] = 0x60;
+      CHECK(r.lampMem() == want);
+      for (int i = 0; i < 9; ++i) CHECK(r.lampMem()[i] == kLampStock[i]);  // bytes 0-8 untouched
+      CHECK(res.resetSent);
+      CHECK(r.wireWrites() == 1);
+      CHECK(!res.oldBytesPath.empty()); }
+
+    // already that selector: nothing written
+    { LampRig r(kLampStock);
+      CHECK(r.write(0x20).status == LS::NothingToDo);
+      CHECK(r.wireWrites() == 0); }
+
+    // an un-vetted selector is refused before anything is read or written
+    { LampRig r(kLampStock);
+      CHECK(r.write(0x63).status == LS::AbortedBadSelector);
+      CHECK(r.lampMem() == kLampStock);
+      CHECK(r.wireWrites() == 0); }
+
+    // the window changed since the operator confirmed: refuse, write nothing
+    { LampRig r(kLampStock);
+      Bytes10 stale = kLampStock; stale[0] = 0x00;    // confirmed over different bytes
+      CHECK(r.write(0x60, &stale).status == LS::AbortedChanged);
+      CHECK(r.lampMem() == kLampStock);
+      CHECK(r.wireWrites() == 0); }
+
+    // the cluster rejects the write: reported as failed, window unchanged
+    { LampRig r(kLampStock);
+      r.fake.write = FakeCluster::Write::Rejected;
+      CHECK(r.write(0x60).status == LS::WriteFailed);
+      CHECK(r.lampMem() == kLampStock); }
+
+    // signature missing: refuse to write
+    { LampRig r(kLampStock);
+      r.fake.mem[0x1C0] = 0x00;
+      CHECK(r.write(0x60).status == LS::AbortedSignature);
+      CHECK(r.lampMem() == kLampStock);
+      CHECK(r.wireWrites() == 0); }
 }
 
 // ---------------------------------------------------------------- write flow
@@ -1258,6 +1425,8 @@ static void testOpenPort() {
 int main() {
     const std::pair<const char*, void (*)()> suites[] = {
         {"wire gate",             testWireGate},
+        {"lamp gate",             testLampGate},
+        {"lamp flow",             testLampFlow},
         {"write: happy path",     testWriteHappyPath},
         {"write: refusals",       testWriteRefusals},
         {"write: failure modes",  testWriteFailureModes},

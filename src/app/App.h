@@ -8,6 +8,7 @@
 #include "flow/Ic204Backup.h"
 #include "flow/CodingAnalyzer.h"
 #include "flow/Ic204Coding.h"
+#include "flow/Ic204Lamp.h"
 #include "flow/WriteGate.h"
 
 #include <string>
@@ -59,6 +60,15 @@ private:
     void startIdentify();
     void startBackup();
     void startBackupCoding();  // read-only: save just the 9 bytes at 0x1D0
+    void startReadPreheat();   // read-only: sample the 0x0260 "diesel preheat" bytes
+    void startProbeLamp();     // read-only: read the 10-byte lamp window + preview the change
+    void startRehearseLamp();  // dry-run the lamp write (backs up + every check, no write)
+    void startWriteLamp();     // the guarded 0x0269 lamp write
+    void requestLampConfirm(); // stage the lamp write and open the confirm modal
+    void drawLampPanel();      // the "Lamp fix (0x0269)" block
+    void drawLampConfirmModal();
+    const char* lampBlocker() const;  // lamp write preconditions
+    uint8_t     lampChoiceValue() const;
     void startProbe();
     void startRehearsal();     // read-only: every check a write would do, then stop
     void startWriteCoding();   // the only action that changes the cluster
@@ -141,6 +151,22 @@ private:
     bool                           backupCoversCoding_ = false; // this connection
     bool                           fullBackup_ = false;         // this connection
     CodingAnalyzer::Result         coding_;
+    // Read-only study of the 0x0260 "diesel preheat" region (the "heatlamp"):
+    // sampled bytes and whether a read has happened. No write path touches this.
+    bool                           preheatRead_ = false;
+    std::array<uint8_t, 16>        preheat_{};
+    // ---- lamp fix (0x0260 window, 0x0269 selector) ----
+    int                            lampSelIdx_   = 0;      // index into kLampChoices
+    bool                           lampProbed_   = false;  // 10-byte window read this connection
+    std::array<uint8_t, 10>        lampBefore_{};          // the probed current window
+    bool                           lampRehearsed_ = false; // dry run passed for this exact change
+    std::array<uint8_t, 10>        lampRehearsedCurrent_{};
+    uint8_t                        lampRehearsedSel_ = 0;
+    Ic204Lamp::Result              lastLampWrite_;
+    bool                           haveLampResult_ = false;
+    bool                           wantLampConfirm_ = false; // open the lamp confirm next frame
+    uint8_t                        lampWriteSel_ = 0;        // staged selector for the confirmed write
+    std::array<uint8_t, 10>        lampWriteExpected_{};     // bytes the confirm was shown over
     int                            targetIdx_   = 0; // index into variant table
     bool                           targetOriginal_ = false; // ORIGINAL chosen instead
     int                            selectTab_   = -1; // one-shot: force Basic(0)/Advanced(1)
